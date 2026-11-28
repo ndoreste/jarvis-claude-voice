@@ -2,6 +2,26 @@
 
 Jarvis lo uso a diario desde el 06/11/2026. Este es el historial real de cambios e incidencias, con síntoma, causa y arreglo.
 
+## 2026-11-28
+
+Objetivo del día: que todo lo que le digo sea inmediato, y que entienda mi acento canario.
+
+### Añadido
+- **Adaptado al acento canario** ([docs/acento.md](docs/acento.md)): medí con 40 frases leídas por mí cuántas palabras fallaba cada modelo de Whisper. La conversación pasa a `small` en la gráfica con vocabulario propio (15,7 % de palabras mal frente a 19,1 % en la NPU, por 0,04 s más). El oyente compara las órdenes por cómo suenan con seseo, yeísmo y s aspirada (`sound_key`), y el cerebro recibe cómo hablo (`acento` y `vocabulario_voz` en `usuario.toml`). Script de medida: `scripts/medir-acento.py`.
+- **Más acciones al momento**: cambiar un evento (avisos solo por notificación, hora, título), abrir una carpeta en VS Code, cerrar pestañas de Chrome por su título, contar archivos y el más grande, estado del PC (micro, salida, volumen) y leer los últimos WhatsApp de un chat (el texto no se guarda en ningún log).
+- **Trabajadores por proyecto**: «en el proyecto LinkedIn, …» empieza en 0,17 s (antes ~20 s) en una sesión abierta dentro de esa carpeta; si el general está ocupado, se abre un segundo. Como mucho tres.
+
+### Arreglado
+| Síntoma | Causa | Arreglo |
+|---|---|---|
+| Decía «Enseguida, señor.» y no creaba el evento | El turno llegaba cortado justo después del texto y el reintento solo valía sin texto | Se repite en silencio si solo había dicho «Enseguida» y ninguna acción se hizo |
+| «Cámbialo a un día antes» se tomaba como su propio eco | Se parecía a «…un día antes…» que estaba diciendo | Una orden cuyo verbo no estaba diciendo no es eco |
+| Se perdía la respuesta a «¿Es a mí, señor?» | La ventana de 10 s contaba desde que acababa de hablar | Cuenta desde que empieza; y «¿Puedes ponerle…?» ya es una orden |
+| El resultado de una tarea de 10 s llegaba 34 s tarde | Esperaba los 40 s de silencio antes de mirar las tareas | Con una tarea en marcha mira cada 2 s |
+| «Cierra WhatsApp» → «Ya estaba cerrado» | La app de la Tienda es `WhatsApp.Root.exe` | Vale un programa «app.algo.exe» |
+| «La cita del 13» no se encontraba (era el 3) | Solo buscaba ese día | Si no está, busca en los próximos 90 días |
+| Dos API al encender el PC | El vigilante miraba la lista de procesos de antes de esperar | No lanza otra si una arrancó hace menos de 3 min |
+
 ## 2026-11-26
 
 Objetivo del día: que hablar con Jarvis se parezca a las películas, con respuestas en 1–2 s y órdenes que se hagan al momento.

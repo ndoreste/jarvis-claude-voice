@@ -6,7 +6,7 @@ Funciona con la **suscripción de Claude** (Pro o Max): ni la voz ni las tareas 
 
 [![HUD de Jarvis](assets/img/hud.png)](docs/presentacion.pdf)
 
-**[📑 Presentación (PDF)](docs/presentacion.pdf)** · **[🛠️ Guía de instalación paso a paso](docs/INSTALACION.md)** · **[🧭 Arquitectura](docs/arquitectura.md)** · **[🔐 Seguridad y privacidad](docs/seguridad.md)**
+**[📑 Presentación (PDF)](docs/presentacion.pdf)** · **[🛠️ Guía de instalación paso a paso](docs/INSTALACION.md)** · **[🧭 Arquitectura](docs/arquitectura.md)** · **[🔐 Seguridad y privacidad](docs/seguridad.md)** · **[🗣️ Adaptado a mi acento canario](docs/acento.md)**
 
 > Proyecto personal en uso diario desde el 06/11/2026. Está montado sobre [OpenJarvis](https://github.com/open-jarvis/OpenJarvis) (Apache 2.0) y este repo publica mis scripts y mis cambios, no un producto empaquetado.
 
@@ -28,8 +28,9 @@ Funciona con la **suscripción de Claude** (Pro o Max): ni la voz ni las tareas 
 
 ## Por qué es distinto
 
-Hay otros proyectos que juntan voz y Claude Code; el más conocido es [ethanplusai/jarvis](https://github.com/ethanplusai/jarvis), para macOS. Este se diferencia en cinco puntos:
+Hay otros proyectos que juntan voz y Claude Code; el más conocido es [ethanplusai/jarvis](https://github.com/ethanplusai/jarvis), para macOS. Este se diferencia en seis puntos:
 
+- **Adaptado a un acento concreto: el canario.** Seseo y aspiro la s final, y no he visto otro asistente que se ajuste a eso. Medí con 40 frases leídas por mí cuántas palabras fallaba cada modelo de Whisper (de 36,8 % a 9,4 %), elegí el que mejor me entiende sin perder fluidez, le di mi vocabulario y el código compara las órdenes por cómo suenan («Sierra WhatsApp» = «Cierra WhatsApp»). La medida, los cambios y cómo adaptarlo a tu acento están en **[docs/acento.md](docs/acento.md)**.
 - **Windows y español.** Lo despiertas con una sola frase, «Hola Jarvis» (vale también «Ola Jarvis», como la escribe a veces Whisper), que se transcribe en local; el nombre se reconoce por similitud fonética aunque lo escriba mal. Solo esa frase lo despierta: nombrarlo mientras hablas de otra cosa no. «Hey Jarvis» (openWakeWord) viene desactivado y se puede encender en `escucha.py`.
 - **Confirmación obligatoria.** Enviar, publicar, pagar o borrar nunca se hace a la primera, porque una falsa activación de voz no puede tener consecuencias. Claude Code deja la tarea en `CONFIRMAR`, Jarvis te lo pregunta y solo con tu «sí» se reanuda la sesión. El script solo acepta la confirmación de un permiso que Jarvis ya te ha preguntado, de esa misma sesión, reciente y de un solo uso, así que una inyección de prompt no puede pedir una acción nueva «ya confirmada».
 - **Sin API de pago.** Los procesos de Claude se lanzan sin `ANTHROPIC_API_KEY` ni variables de Bedrock o Vertex, así que siempre usan la sesión de claude.ai.
@@ -55,10 +56,10 @@ flowchart LR
 ```
 
 1. **Oído.** `escucha.py` escucha el micro en local. Se activa solo con «Hola Jarvis» al principio de una frase (Whisper y similitud fonética). «Hey Jarvis» (openWakeWord) está apagado por defecto (`WAKE_BY_HEY_JARVIS`).
-   Lo que le pides dentro de la conversación se transcribe con Whisper `small`, en la **NPU** si el PC la tiene (OpenVINO, 0,3–0,7 s por frase).
+   Lo que le pides dentro de la conversación se transcribe con Whisper `small` por OpenVINO, en la **gráfica** con vocabulario propio (~0,4 s por frase; elegido midiendo con mi acento, ver [docs/acento.md](docs/acento.md)) o, si no, en la NPU o la CPU.
 2. **Cerebro.** Una sesión de `claude -p` en modo *stream-json* que nunca se cierra, con Sonnet, sin MCP ni plugins y con solo tres herramientas permitidas: búsqueda web, lectura web y `jarvis-herramienta`. La primera frase suele estar lista en ~1 s y la voz empieza con ella, sin esperar al resto.
 3. **Manos rápidas.** Lo simple (abrir, cerrar, música, volumen, carpetas, archivos, notas…) lo hace `bin/acciones_pc.py` directamente con la API de Windows, en 1–3 s.
-4. **Manos completas.** Lo demás lo hace un **trabajador siempre encendido** (`bin/trabajador_claude.py`): una sesión de Claude Code que se queda abierta, con todo tu entorno, el modo de permisos `auto` y tu Chrome (`--chrome`). Empieza en menos de 1 s, una consulta sencilla acaba en 7–9 s y recuerda las tareas anteriores. Si está ocupado, o la tarea es en un proyecto, va como `claude -p` aparte.
+4. **Manos completas.** Lo demás lo hace un **trabajador siempre encendido** (`bin/trabajador_claude.py`): una sesión de Claude Code que se queda abierta, con todo tu entorno, el modo de permisos `auto` y tu Chrome (`--chrome`). Empieza en menos de 1 s, una consulta sencilla acaba en 7–9 s y recuerda las tareas anteriores. Cada proyecto tiene el suyo, abierto dentro de su carpeta (con su `CLAUDE.md`, memoria y skills), y si el general está ocupado se abre un segundo; como mucho tres a la vez. Sin hueco, la tarea va como `claude -p` aparte.
 5. **Voz.** ElevenLabs (`eleven_turbo_v2_5`) sintetiza frase a frase mientras el cerebro escribe. Si falla, lee la respuesta la voz de Windows.
 6. **Reservas.** Si Sonnet falla o se llega al límite del plan, contesta Haiku por OpenRouter a través de la API de OpenJarvis.
 
@@ -92,12 +93,14 @@ jarvis-claude-voice/
 │   ├── cambios-openjarvis.patch
 │   └── UPSTREAM_COMMIT        # Versión de OpenJarvis con la que está probado
 ├── config/                    # Plantillas: usuario.toml, config.toml y SOUL.md
-├── scripts/                   # Aplicar el overlay, guardar claves, escáner de secretos, sincronizar
+├── scripts/                   # Aplicar el overlay, guardar claves, escáner de secretos, sincronizar, medir el acento
 ├── docs/
 │   ├── INSTALACION.md         # Paso a paso, de cero a «Hola Jarvis»
 │   ├── arquitectura.md
 │   ├── seguridad.md
 │   ├── solucion-de-problemas.md
+│   ├── acento.md              # Cómo se adaptó Jarvis al acento canario (medida y cambios)
+│   ├── frases-acento.md       # Las 40 frases de la medida
 │   └── presentacion.pdf
 └── assets/img/
 ```
@@ -129,6 +132,7 @@ Resumen; el paso a paso completo, con lo que deberías ver en cada paso, está e
 - **Una activación de voz no es una orden firmada.** Con el micro siempre abierto habrá falsas activaciones. Por eso lo irreversible pide confirmación, y la marca de confirmación la pone el código, no el texto dictado.
 - **No todo tiene que pasar por un agente.** Abrir Spotify con Claude Code tardaba 15–20 s; con una llamada directa a Windows, 1 s. El modelo decide qué hacer y el código lo hace.
 - **Que el sistema sea rápido de oír importa más que la velocidad del modelo.** Pasar de esperar la respuesta completa a hablar frase a frase notó más que cambiar de modelo.
+- **Con un acento, mide antes de suponer.** Creía que el problema era el seseo y apenas cuenta un punto: lo que falla son la «p» suave, los números («el tres» → «el 13») y los nombres propios. Y el mismo modelo acierta una quinta parte más en la gráfica que en la NPU, solo porque allí admite vocabulario.
 - **Los fallos de un asistente de voz son casi siempre de audio, no de IA.** Micrófonos que mandan ceros en silencio, frases cortadas a los 6 s, dos oyentes a la vez… el [historial](CHANGELOG.md) lo cuenta con detalle.
 - **`pythonw.exe` no siempre significa «sin ventana».** El del entorno virtual de uv es un lanzador que abre el `python.exe` con consola. Las tareas se lanzan con el `pythonw.exe` real.
 - **Una clave de API con límite propio puede fallar aunque la cuenta tenga saldo.** ElevenLabs respondía 401 con 74.000 créditos disponibles, porque la clave estaba limitada a 10.000.
