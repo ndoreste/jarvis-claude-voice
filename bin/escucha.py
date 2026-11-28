@@ -50,13 +50,14 @@ import sounddevice as sd
 from openwakeword.model import Model
 
 import diario_acciones as diario
-from acciones_pc import ActionError, duck_media, restore_media
+from acciones_pc import ActionError, duck_media, playing_sessions, restore_media
 from ajustes import USUARIO
 from cerebro_claude import ClaudeBrain
 from escriba_activo import escriba_dictando
 from memoria_voz import RESUME_REQUEST, VoiceMemory
 from eco_aec import EchoCanceller
 from microfono import FRAME, SAMPLE_RATE, Microphone, MicUnavailable
+from palmadas import ClapDetector
 from respuesta import Answer, speech_chunks
 from trabajador_claude import ensure_running as ensure_worker
 from trabajador_claude import prewarm_recent_project
@@ -334,6 +335,13 @@ MAX_CONTINUATIONS = 3
 MIC_RETRY_S = 5
 # [Nau] Mientras Escriba dicta (y un poco después) Jarvis no hace caso de lo que oye
 ESCRIBA_GRACE_S = 2.0
+# [Nau] 28/11/2026: palmadas (palmadas.py) → acción al momento, sin despertarle.
+# Solo con Jarvis en espera: no durante una charla, mientras habla ni con música o vídeo sonando.
+CLAP_ACTIONS = {
+    2: "interfaz",  # la abre o, si ya está abierta, la cierra
+    3: "spotify",  # lo abre y le da al play (cerrarlo, por ahora, a mano)
+}
+CLAP_COOLDOWN_S = 3.0  # tras una tanda, unos segundos sin hacer caso a más palmadas
 # [Nau] Un solo oyente: el vigilante y el arranque de sesión lo lanzaban a la vez (08/11/2026)
 SINGLE_INSTANCE_MUTEX = "Local\\JarvisEscucha"
 ERROR_ALREADY_EXISTS = 183
@@ -1798,9 +1806,44 @@ def onset_ratio(segment: np.ndarray) -> float:
     return float(np.sqrt(np.mean(head ** 2))) / total if total and head.size else 0.0
 
 
+def clap_order(count: int, hud_open: bool) -> tuple[str, list[str]]:
+    """Qué hace una tanda: (para el log, acción al momento)."""
+    if CLAP_ACTIONS[count] == "interfaz":
+        if hud_open:
+            return "cerrar la interfaz", ["accion", "cerrar", "interfaz"]
+        return "abrir la interfaz", ["accion", "abrir", "interfaz"]
+    return "Spotify con la última canción", ["accion", "musica", "play"]
+
+
+def _run_clap_action(count: int) -> None:
+    """(En otro hilo) la acción de la tanda; abrir la interfaz espera a su ventana unos segundos."""
+    from acciones_pc import _hud_window
+    from herramientas_voz import parse_action, run_action
+
+    what, argv = clap_order(count, bool(_hud_window()))
+    outcome, text = run_action(parse_action(argv), order=f"{count} palmadas")
+    log.info("Palmadas: %d → %s (%s: %s)", count, what, outcome, text)
+
+
+def on_claps(count: int) -> bool:
+    """[Nau] 28/11/2026: una tanda de palmadas con Jarvis en espera. True si hizo algo."""
+    if count not in CLAP_ACTIONS:
+        if count > 1:  # un golpe suelto (la mesa, el teclado) no se apunta
+            log.info("Palmadas: %d, sin acción", count)
+        return False
+    playing = playing_sessions()
+    if playing:  # la batería de una canción no debe abrir nada
+        log.info("Palmadas: %d, ignoradas porque suena %s", count, ", ".join(playing))
+        return False
+    threading.Thread(target=_run_clap_action, args=(count,), daemon=True, name="palmadas").start()
+    return True
+
+
 def listen(stream: Microphone, wake: Model, model_name: str) -> None:
     """Bucle principal: espera a oír su nombre y lleva la conversación."""
     segmenter = Segmenter()
+    claps = ClapDetector()
+    claps_quiet_until = 0.0
     peak_rms = 0.0
     last_level_log = time.monotonic()
     last_sound = time.monotonic()
@@ -1834,7 +1877,11 @@ def listen(stream: Microphone, wake: Model, model_name: str) -> None:
         if now < deaf_until:
             if segmenter.frames:
                 segmenter = Segmenter()
+            claps = ClapDetector()
             continue
+        clap_count = claps.push(frame)
+        if clap_count is not None and now >= claps_quiet_until and on_claps(clap_count):
+            claps_quiet_until = now + CLAP_COOLDOWN_S
         if score >= WAKE_THRESHOLD:
             log.info("Activado por «Hey Jarvis» (%.2f)", score)
             question = ""
@@ -1916,6 +1963,7 @@ def listen(stream: Microphone, wake: Model, model_name: str) -> None:
         _thread.touch()
         wake.reset()
         segmenter = Segmenter()
+        claps = ClapDetector()  # el audio de la charla no pasó por él: sin tandas a medias
         # La conversación lee el micro por su cuenta: sin esto, al acabar una de más de
         # 10 min se tomaba como «silencio digital» y se reabría el micro sin motivo
         last_sound = time.monotonic()
