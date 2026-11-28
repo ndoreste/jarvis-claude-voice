@@ -3,7 +3,7 @@
 dispatch(args) hace una acción y devuelve (resultado, qué, cómo deshacerla). Resultados:
     hecho      ya dijo «Enseguida, señor.»: no se añade nada
     decir      el texto se dice en voz alta («He mandado «x» a mi papelera.»)
-    confirmar  el texto es una pregunta («¿Le mando a Diego: …?»); el envío espera al «sí»
+    confirmar  el texto es una pregunta («¿Le mando a Luis: …?»); el envío espera al «sí»
                que comprueba el oyente (diario_acciones.take_pending)
 Las de siempre (abrir, música, volumen, archivos…) siguen en acciones_pc.run. Las nuevas:
 borrar, recuperar, deshacer, whatsapp, correo, agendar, desagendar, rutina, guardar_rutina.
@@ -21,7 +21,8 @@ import diario_acciones as diario
 from acciones_pc import SpeakError
 
 NEW_KINDS = {"borrar", "recuperar", "deshacer", "whatsapp", "correo", "agendar", "desagendar",
-             "rutina", "guardar_rutina"}
+             "evento", "rutina", "guardar_rutina", "leer_whatsapp"}
+SPOKEN_PC_KINDS = {"contar", "estado"}  # acciones de acciones_pc cuyo resultado se dice
 READBACK_MAX_CHARS = 220  # lo que se lee en voz alta de un mensaje largo antes de enviarlo
 
 
@@ -116,6 +117,11 @@ def run_inverse(undo: dict) -> str:
 
         google_voz.recreate_event(undo["evento"])
         return f"vuelve a estar «{undo['evento'].get('summary', 'el evento')}» en tu calendario"
+    if special == "editar_evento":
+        import google_voz
+
+        google_voz.patch_event(undo["id"], undo["cambios"])
+        return f"«{undo.get('titulo', 'el evento')}» vuelve a estar como antes"
     raise SpeakError("Eso no sé deshacerlo.")
 
 
@@ -166,23 +172,78 @@ def _email(args: argparse.Namespace, order: str) -> tuple[str, str, None]:
 def _add_event(args: argparse.Namespace) -> tuple[str, str, dict]:
     import google_voz
 
-    event = google_voz.add_event(args.valor, args.inicio, args.fin, args.lugar)
+    reminders = google_voz.parse_reminders(args.avisos)
+    event = google_voz.add_event(args.valor, args.inicio, args.fin, args.lugar, reminders)
     when = google_voz.when_text(event.get("start", {}))
-    return ("decir", f"Apuntado en tu calendario: «{event.get('summary', args.valor)}», {when}.",
+    extra = f", con {google_voz.reminders_text(reminders)}" if reminders else ""
+    return ("decir", f"Apuntado en tu calendario: «{event.get('summary', args.valor)}», {when}{extra}.",
             {"especial": "quitar_evento", "id": event.get("id", ""), "titulo": event.get("summary", "")})
 
 
-def _remove_event(args: argparse.Namespace, order: str) -> tuple[str, str, None]:
+EDIT_SEARCH_DAYS = 90  # para cambiar un evento se busca más lejos que para quitarlo
+
+
+def _one_event(args: argparse.Namespace, verb: str, days: int = 14) -> dict:
+    """El evento al que se refiere (por título y, si lo dice, el día). Con varios, pregunta."""
     import google_voz
 
-    found = google_voz.find_events(args.valor, args.dia)
+    found = google_voz.find_events(args.valor, args.dia, days)
+    if not found and args.dia:
+        # [Nau] 28/11/2026: dijo «el 13» por «el 3» y no lo encontraba: se busca en los
+        # próximos días sin el día
+        found = google_voz.find_events(args.valor, "", days)
     if not found:
         raise SpeakError(f"No encuentro «{args.valor}» en tu calendario.")
     if len(found) > 1:
         options = "; ".join(f"«{e.get('summary', '')}» {google_voz.when_text(e.get('start', {}))}"
                             for e in found[:3])
-        raise SpeakError(f"Tengo varios: {options}. ¿Cuál quito?")
-    event = found[0]
+        raise SpeakError(f"Tengo varios: {options}. ¿Cuál {verb}?")
+    return found[0]
+
+
+def _edit_event(args: argparse.Namespace) -> tuple[str, str, dict]:
+    """[Nau] 28/11/2026: cambiar un evento al momento (avisos, hora, título, lugar). Antes,
+    «ponle un aviso un día antes» era una tarea de 5–15 s."""
+    import google_voz
+
+    adding = args.avisos.strip().startswith("+")  # «+2h»: añade a los que ya tiene
+    reminders = google_voz.parse_reminders(args.avisos.strip().lstrip("+"))
+    if reminders is None and not (args.inicio or args.titulo or args.lugar):
+        raise SpeakError("¿Qué le cambio al evento?")
+    event = _one_event(args, "cambio", EDIT_SEARCH_DAYS)
+    if adding and reminders:
+        reminders = sorted(set(reminders) | set(google_voz.reminder_minutes(event)), reverse=True)
+        if len(reminders) > google_voz.MAX_REMINDERS:
+            raise SpeakError(f"Google solo admite {google_voz.MAX_REMINDERS} avisos por evento.")
+    changes: dict = {}
+    said: list[str] = []
+    if args.inicio:  # lo primero que se dice es la hora nueva
+        changes.update(google_voz.moved_times(event, args.inicio, args.fin))
+        said.append("ahora " + google_voz.when_text(changes["start"]))
+    if reminders is not None:
+        changes["reminders"] = google_voz.reminders_body(reminders)
+        said.append(("con " if said else "") + google_voz.reminders_text(reminders)
+                    + (" por notificación" if reminders else ""))
+    if args.titulo:
+        changes["summary"] = args.titulo.strip()
+        said.append(f"se llama «{changes['summary']}»")
+    if args.lugar:
+        changes["location"] = args.lugar.strip()
+        said.append(f"en {changes['location']}")
+    before = {"reminders": google_voz.current_reminders(event)} if "reminders" in changes else {}
+    for key in ("start", "end", "summary", "location"):
+        if key in changes:
+            before[key] = event.get(key, "" if key in ("summary", "location") else {})
+    updated = google_voz.patch_event(event["id"], changes)
+    title = updated.get("summary", event.get("summary", ""))
+    return ("decir", f"Listo: «{title}», {', '.join(said)}.",
+            {"especial": "editar_evento", "id": event["id"], "cambios": before, "titulo": title})
+
+
+def _remove_event(args: argparse.Namespace, order: str) -> tuple[str, str, None]:
+    import google_voz
+
+    event = _one_event(args, "quito")
     title, when = event.get("summary", ""), google_voz.when_text(event.get("start", {}))
 
     def remove() -> str:
@@ -212,7 +273,12 @@ def dispatch(args: argparse.Namespace, order: str = "") -> tuple[str, str, dict 
     if kind not in NEW_KINDS:
         before = snapshot(args)
         done = pc.run(kind, args.valor, args.texto, args.en, args.abrir, args.lista)
-        return "hecho", done, inverse_for(args, done, before)
+        # [Nau] 28/11/2026: lo que es una respuesta («hay 12 PDF», «te escucho por…») se dice
+        return ("decir" if kind in SPOKEN_PC_KINDS else "hecho"), done, inverse_for(args, done, before)
+    if kind == "leer_whatsapp":
+        import whatsapp_voz
+
+        return "decir", whatsapp_voz.read(args.valor), None
     if kind == "deshacer":
         return "decir", diario.undo(run_inverse), None
     if kind == "borrar":
@@ -233,6 +299,8 @@ def dispatch(args: argparse.Namespace, order: str = "") -> tuple[str, str, dict 
         return _add_event(args)
     if kind == "desagendar":
         return _remove_event(args, order)
+    if kind == "evento":
+        return _edit_event(args)
     if kind == "rutina":
         return _routine(args, order)
     return "decir", diario.save_routine(args.valor), None
@@ -252,6 +320,8 @@ def run(args: argparse.Namespace, order: str = "", spec: str = "") -> tuple[str,
     except google_voz.GoogleError as exc:
         return "decir", str(exc)
     if outcome in ("hecho", "decir") and args.tipo not in ("deshacer", "rutina", "guardar_rutina"):
+        # los mensajes leídos no se guardan en el registro (privacidad), solo que se leyeron
+        shown = f"leídos los WhatsApp de {args.valor}" if args.tipo == "leer_whatsapp" else text
         diario.record(args.tipo, spec or f"accion {args.tipo} {shlex.quote(args.valor)}".strip(),
-                      text, order, undo)
+                      shown, order, undo)
     return outcome, text

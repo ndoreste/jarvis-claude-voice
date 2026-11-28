@@ -31,6 +31,10 @@ PERFIL: str = str(_SETTINGS.get("perfil") or "").strip()
 PROYECTOS = Path(os.path.expandvars(os.path.expanduser(
     str(_SETTINGS.get("proyectos") or "~/claudeProjects"))))
 CONTACTOS_WHATSAPP: str = str(_SETTINGS.get("contactos_whatsapp") or "").strip()
+# [Nau] 28/11/2026: cómo habla (para que el cerebro entienda las transcripciones de su acento)
+# y palabras que Whisper debe esperar (se añaden a su vocabulario inicial)
+ACENTO: str = str(_SETTINGS.get("acento") or "").strip()
+VOCABULARIO_VOZ: str = str(_SETTINGS.get("vocabulario_voz") or "").strip()
 
 
 def claude_exe() -> str:

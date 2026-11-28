@@ -24,14 +24,32 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 HOTWORDS = "Jarvis"
+def _extra_vocabulary() -> str:
+    """[Nau] 28/11/2026: palabras de su acento y de su zona (vocabulario_voz en
+    data/usuario.toml), para que Whisper las espere; nada personal en el código."""
+    import tomllib
+    from pathlib import Path
+
+    home = Path(os.environ.get("OPENJARVIS_HOME") or Path(__file__).resolve().parents[4] / "data")
+    try:
+        with (home / "usuario.toml").open("rb") as fh:
+            return str(tomllib.load(fh).get("vocabulario_voz") or "").strip()
+    except (OSError, ValueError):
+        return ""
+
+
 INITIAL_PROMPT = (
     "Conversación en español de España con su asistente. Nau habla de CorGon, ASIR, "
-    "Linux, VirtualBox, WhatsApp, Obsidian, Chrome, Skool, Imperio Agéntico, el micro y la agenda."
-)
+    "Linux, VirtualBox, WhatsApp, Obsidian, Chrome, Skool, Imperio Agéntico, el micro y la agenda. "
+    + _extra_vocabulary()
+).strip()
 # [Nau] 26/11/2026: modelos que se pueden pedir además del de config (campo «model»)
 EXTRA_MODELS = {"small"}
 # Y su versión de OpenVINO (NPU/gráfica), mucho más rápida; si falla, faster-whisper en la CPU
-OPENVINO_MODELS = {"small": OpenVinoWhisper("whisper-small-int8-ov")}
+# [Nau] 28/11/2026: en la gráfica primero, porque admite el vocabulario inicial. Medido con las
+# 40 frases de prueba del usuario (con seseo): 15,7 % de palabras mal frente a 19,1 % en la NPU sin
+# vocabulario, por 0,04 s más (0,42 s por frase). Si la gráfica falla, NPU y luego CPU.
+OPENVINO_MODELS = {"small": OpenVinoWhisper("whisper-small-int8-ov", ("GPU", "NPU", "CPU"))}
 
 
 @SpeechRegistry.register("faster-whisper")

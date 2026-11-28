@@ -85,19 +85,28 @@ def _worker():
     return trabajador_claude
 
 
-def _worker_can_take(sesion: str, proyecto: str) -> bool:
-    """[Nau] 26/11/2026: ¿la hace el trabajador? Sí, salvo si está ocupado (no se espera en
-    cola: va aparte, como antes), si es en un proyecto (arranca en su carpeta) o si continúa
-    una sesión que no es la suya."""
-    if proyecto:
-        return False
+def _worker_for(sesion: str, proyecto: str) -> tuple[str | None, Path | None]:
+    """[Nau] 26/11/2026: ¿la hace un trabajador siempre encendido? (clave, carpeta).
+    [Nau] 28/11/2026: también las de un proyecto (su propio trabajador, abierto en su carpeta)
+    y, si el general está ocupado, un segundo general. (None, None) → aparte, en frío, como
+    antes: no hay hueco, continúa una sesión ajena o el proyecto no existe (lo dice tarea_claude)."""
     try:
-        state = _worker().worker_state()
+        worker = _worker()
+        folder = None
+        if proyecto:
+            from tarea_claude import find_project
+
+            folder = find_project(proyecto)
+            if folder is None:
+                return None, None
+        key = worker.choose(sesion, None if sesion else folder)
+        if key and key.startswith("p-") and folder is None:  # continúa una de su proyecto
+            carpeta = worker.worker_state(key).get("carpeta")
+            folder = Path(carpeta) if carpeta else None
+        return key, folder
     except Exception:  # noqa: BLE001 - sin trabajador, como antes
-        return False
-    if state.get("ocupado"):
-        return False
-    return not sesion or sesion == state.get("session_id")
+        logger.exception("No se puede elegir trabajador")
+        return None, None
 
 
 def _python() -> str:
@@ -195,7 +204,8 @@ class ClaudeCodeTaskTool(BaseTool):
         task_id = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
         sesion = str(params.get("sesion", "") or "").strip()
         proyecto = str(params.get("proyecto", "") or "").strip()
-        use_worker = _worker_can_take(sesion, proyecto)
+        worker_key, worker_folder = _worker_for(sesion, proyecto)
+        use_worker = worker_key or False
         task = {
             "id": task_id,
             "tarea": tarea,
@@ -212,8 +222,8 @@ class ClaudeCodeTaskTool(BaseTool):
         if use_worker:
             # [Nau] 26/11/2026: la hace el trabajador siempre encendido (sin arranque en frío)
             try:
-                _worker().ensure_running()
-                logger.info("Tarea %s para el trabajador", task_id)
+                _worker().ensure_running(worker_key, worker_folder)
+                logger.info("Tarea %s para el trabajador %s", task_id, worker_key)
                 return self._launched(task_id)
             except OSError:
                 logger.exception("No arranca el trabajador; la tarea va aparte")

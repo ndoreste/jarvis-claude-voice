@@ -32,8 +32,9 @@ SAMPLE_RATE = 16000
 class OpenVinoWhisper:
     """Un modelo Whisper de OpenVINO; se carga la primera vez que se usa."""
 
-    def __init__(self, folder: str) -> None:
+    def __init__(self, folder: str, devices: tuple[str, ...] = DEVICES) -> None:
         self._path = MODELS_DIR / folder
+        self._devices = devices
         self._pipe = None
         self._use_prompt = True
         self._failed = False
@@ -48,7 +49,7 @@ class OpenVinoWhisper:
 
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         errors = []
-        for device in DEVICES:
+        for device in self._devices:
             try:
                 self._pipe = ov_genai.WhisperPipeline(str(self._path), device,
                                                       CACHE_DIR=str(CACHE_DIR))

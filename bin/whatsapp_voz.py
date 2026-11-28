@@ -1,4 +1,4 @@
-"""[Nau] 27/11/2026: WhatsApp al momento para Jarvis («mándale un WhatsApp a Diego: …»).
+"""[Nau] 27/11/2026: WhatsApp al momento para Jarvis («mándale un WhatsApp a Luis: …»).
 
 Habla directamente con el servidor de WhatsApp de Nau (whatsapp-mcp-ts, MCP por HTTP en
 127.0.0.1:8766), sin tarea de Claude Code: buscar y enviar tarda <1 s.
@@ -86,7 +86,7 @@ def resolve(name: str) -> tuple[str, str]:
         found = json.loads(_call("search_contacts", {"query": name}) or "[]")
     except ValueError:
         found = []
-    if not found and " " in name:  # «Diego Trocoli» → prueba con el nombre de pila
+    if not found and " " in name:  # «Luis García» → prueba con el nombre de pila
         found = json.loads(_call("search_contacts", {"query": name.split()[0]}) or "[]")
     scored = sorted(((_similarity(name, c.get("name", "")), c) for c in found),
                     key=lambda t: t[0], reverse=True)
@@ -99,6 +99,72 @@ def resolve(name: str) -> tuple[str, str]:
     same = [c for s, c in scored if s >= top - 0.05]
     chat = next((c["jid"] for c in same if c["jid"].endswith("@s.whatsapp.net")), same[0]["jid"])
     return names[0], chat
+
+
+READ_COUNT = 3
+READ_MAX_CHARS = 160  # de cada mensaje, lo que se lee en voz alta
+
+
+def _ago(stamp: str) -> str:
+    """'2026-11-28T15:00:00.000Z' → «hace 20 minutos», «ayer a las 18:30»…"""
+    from datetime import datetime, timezone
+
+    try:
+        moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    seconds = (datetime.now(timezone.utc) - moment).total_seconds()
+    local = moment.astimezone()
+    if seconds < 90:
+        return "hace un momento"
+    if seconds < 3600:
+        return f"hace {round(seconds / 60)} minutos"
+    if seconds < 6 * 3600:
+        hours = round(seconds / 3600)
+        return "hace una hora" if hours == 1 else f"hace {hours} horas"
+    days = (datetime.now().astimezone().date() - local.date()).days
+    if days == 0:
+        return f"hoy a las {local:%H:%M}"
+    if days == 1:
+        return f"ayer a las {local:%H:%M}"
+    return f"el {local.day}/{local.month} a las {local:%H:%M}"
+
+
+def _clip(text: str) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= READ_MAX_CHARS else text[:READ_MAX_CHARS].rsplit(" ", 1)[0] + "…"
+
+
+def read(name: str, count: int = READ_COUNT) -> str:
+    """[Nau] 28/11/2026: «¿qué me ha dicho Luis?» al momento (antes, tareas de 11–40 s).
+    Los últimos mensajes de ese chat, del más antiguo al más nuevo, para decirlos en voz alta."""
+    who, chat = resolve(name)
+    raw = _call("list_messages", {"chat_jid": chat, "limit": max(1, min(count, 10))})
+    try:
+        messages = json.loads(raw) if raw.lstrip().startswith("[") else []
+    except ValueError:
+        messages = []
+    if not messages:  # el servidor no tiene el historial de ese chat: queda el último mensaje
+        try:
+            chats = json.loads(_call("list_chats", {"query": chat, "limit": 1}) or "[]")
+        except ValueError:
+            chats = []
+        last = chats[0] if chats else {}
+        if not last.get("last_message_preview"):
+            return f"No tengo mensajes de {who}."
+        sender = "Tú le dijiste" if last.get("last_is_from_me") else f"{who} te dijo"
+        return f"{sender} {_ago(last.get('last_message_time', ''))}: «{_clip(last['last_message_preview'])}»."
+    lines = []
+    for message in reversed(messages):
+        shown = str(message.get("sender_display") or "")
+        # en un chat suelto el remitente es él; en un grupo, su nombre (un número no se dice)
+        if not chat.endswith("@g.us"):
+            shown = who
+        elif not shown or re.fullmatch(r"[\d+ ]+", shown):
+            shown = "Alguien"
+        sender = "Tú" if message.get("is_from_me") else shown
+        lines.append(f"{sender}, {_ago(message.get('timestamp', ''))}: «{_clip(message.get('content', ''))}»")
+    return f"Lo último con {who}. " + ". ".join(lines) + "."
 
 
 def send(chat: str, text: str) -> None:

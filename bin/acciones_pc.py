@@ -108,6 +108,7 @@ CLOSE_EXE = {
     "bloc de notas": "notepad", "google chrome": "chrome", "visual studio code": "code",
     "explorador de archivos": "explorer", "calculadora": "calculatorapp", "word": "winword",
     "configuracion": "systemsettings", "terminal": "windowsterminal",
+    "whatsapp": "whatsapp.root",  # [Nau] 28/11/2026: la app de la Tienda
 }
 FORCE_CLOSE_EXE = {"spotify.exe"}  # al cerrarlo se queda en la bandeja: se termina
 PROTECTED_EXE = {"explorer.exe", "python.exe", "pythonw.exe", "claude.exe"}  # el escritorio y Jarvis
@@ -928,8 +929,15 @@ def close_app(query: str) -> str:
     if folders is not None:
         return folders
     wanted = _plain(APP_ALIASES.get(_plain(query), query))
-    exe_name = CLOSE_EXE.get(wanted, wanted.replace(" ", "")) + ".exe"
-    targets = [(hwnd, exe) for hwnd, _pid, exe in _windows() if exe == exe_name]
+    base = CLOSE_EXE.get(wanted, wanted.replace(" ", ""))
+    exe_name = base + ".exe"
+    windows = _windows()
+    # [Nau] 28/11/2026: WhatsApp es «WhatsApp.Root.exe»; decía «ya estaba cerrado» con él abierto.
+    # Vale también un programa cuyo nombre empieza por el de la app y un punto.
+    same_app = {exe for _h, _p, exe in windows if exe.startswith(base + ".") and exe.endswith(".exe")}
+    if exe_name not in same_app and len(same_app) == 1:
+        exe_name = same_app.pop()
+    targets = [(hwnd, exe) for hwnd, _pid, exe in windows if exe == exe_name]
     if not targets and not _process_alive(exe_name):
         # una app conocida que no está abierta se dice al momento; si no es una app
         # («cierra YouTube», una pestaña), va como tarea
@@ -1215,6 +1223,186 @@ def copy_text(text: str) -> str:
     return "texto copiado al portapapeles"
 
 
+# ── [Nau] 28/11/2026: más acciones al momento («que todo sea inmediato») ───────
+
+TAB_MATCH = 0.75
+FOLDER_SAID = {"downloads": "Descargas", "desktop": "Escritorio", "documents": "Documentos",
+               "pictures": "Imágenes", "music": "Música", "videos": "Vídeos"}
+# «la carpeta de trabajo de Jarvis», «mi carpeta del proyecto LinkedIn» → «jarvis», «linkedin»
+FOLDER_FILLER = re.compile(r"\b(?:de |del )?(?:trabajo|proyecto|proyectos|carpeta|workspace)\b(?: de| del)?",
+                           re.IGNORECASE)
+
+
+def said_folder(folder: Path) -> str:
+    """Cómo se dice una carpeta en voz alta (Downloads → Descargas)."""
+    return FOLDER_SAID.get(folder.name.casefold(), folder.name)
+
+
+def _vscode_exe() -> str | None:
+    """Code.exe de VS Code (no el code.cmd, que abriría una consola)."""
+    import shutil
+
+    candidates = [Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Microsoft VS Code" / "Code.exe",
+                  Path(os.environ.get("ProgramFiles", "")) / "Microsoft VS Code" / "Code.exe"]
+    cmd = shutil.which("code")
+    if cmd:
+        candidates.insert(0, Path(cmd).resolve().parent.parent / "Code.exe")
+    return next((str(c) for c in candidates if c.is_file()), None)
+
+
+def find_folder(name: str) -> Path:
+    """Una carpeta por su nombre: de Windows, un proyecto o, si no, la que más se parezca."""
+    name = name.strip().strip("«»\"'")
+    folder = known_folder(name) or _project_folder(name)
+    core = " ".join(FOLDER_FILLER.sub(" ", _folder_words(name)).split())
+    if folder is None and core:
+        folder = known_folder(core) or _project_folder(core)
+    if folder is None:
+        folder = locate(core or _folder_words(name) or name, folders=True)
+    if not folder.is_dir():
+        raise SpeakError(f"No encuentro la carpeta «{name}».")
+    return folder
+
+
+def open_in_code(name: str) -> str:
+    """«Ábreme la carpeta de trabajo de Jarvis en Visual Studio Code»: abre VS Code con ella
+    (si no se dice carpeta, VS Code solo)."""
+    exe = _vscode_exe()
+    if exe is None:
+        raise ActionError("No encuentro Visual Studio Code instalado.")
+    folder = find_folder(name) if name.strip() else None
+    args = [exe] + ([str(folder)] if folder else [])
+    subprocess.Popen(args, close_fds=True, creationflags=DETACHED, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return f"abierta {said_folder(folder)} en Visual Studio Code" if folder else "abierto Visual Studio Code"
+
+
+def _size_text(size: int) -> str:
+    if size >= 1024 ** 3:
+        return f"{size / 1024 ** 3:.1f} GB".replace(".", ",")
+    if size >= 1024 ** 2:
+        return f"{round(size / 1024 ** 2)} MB"
+    return f"{max(1, round(size / 1024))} KB"
+
+
+def count_files(kind: str = "", where: str = "", open_biggest: bool = False) -> str:
+    """«¿Cuántos PDF hay en Descargas?», «el más grande» y «ábrelo», al momento."""
+    kind_key = _plain(kind).removesuffix("s") if _plain(kind) not in FILE_KINDS else _plain(kind)
+    extensions = FILE_KINDS.get(kind_key) or ((f".{_plain(kind)}",) if _plain(kind) else ())
+    folder = find_folder(where or "descargas")
+    deadline = time.monotonic() + SEARCH_MAX_S
+    count, biggest = 0, (0, None)
+    for current, dirs, files in os.walk(folder):
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in SEARCH_SKIP]
+        for file in files:
+            if extensions and Path(file).suffix.casefold() not in extensions:
+                continue
+            if file.startswith(".") or file.casefold() in ("desktop.ini", "thumbs.db"):
+                continue
+            path = Path(current) / file
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue
+            count += 1
+            if size > biggest[0]:
+                biggest = (size, path)
+        if time.monotonic() > deadline:
+            break
+    label = kind.strip() or "archivos"
+    if _plain(label) in ("pdf", "pdfs"):
+        label = "PDF"
+    if not count:
+        return f"No hay {label} en {said_folder(folder)}."
+    said = f"En {said_folder(folder)} hay {count} {label}"
+    if biggest[1] is not None:
+        said += f"; el más grande es «{biggest[1].name}», de {_size_text(biggest[0])}"
+        if open_biggest:
+            _start(str(biggest[1]))
+            said += ", y lo he abierto"
+    return said + "."
+
+
+def close_tabs(query: str) -> str:
+    """«Cierra las pestañas de Imperio Agéntico»: cierra en Chrome las pestañas cuyo título se
+    parece (pulsa su «Cerrar», como Nau con el ratón). Nunca cierra la ventana entera."""
+    uia, types = _uia()
+    if uia is None:
+        raise ActionError("Sin UI Automation no puedo ver las pestañas.")
+    wanted = _plain(query)
+    if len(wanted) < 3:
+        raise SpeakError("¿Qué pestañas cierro, señor?")
+    tab_cond = uia.CreatePropertyCondition(types.UIA_ControlTypePropertyId, types.UIA_TabItemControlTypeId)
+    button_cond = uia.CreatePropertyCondition(types.UIA_ControlTypePropertyId, types.UIA_ButtonControlTypeId)
+    targets = []
+    for hwnd, _pid, exe in _windows():
+        if exe != "chrome.exe" or _title(hwnd).strip() in HUD_TITLES:
+            continue
+        tabs = uia.ElementFromHandle(hwnd).FindAll(types.TreeScope_Descendants, tab_cond)
+        items = [tabs.GetElement(i) for i in range(tabs.Length)]
+        matching = [t for t in items if _similarity(wanted, t.CurrentName or "") >= TAB_MATCH
+                    or wanted in _plain(t.CurrentName or "")]
+        if matching and len(matching) == len(items):
+            matching = matching[:-1] or matching  # deja una: cerrar todas cerraría la ventana
+        targets += matching
+    if not targets:
+        raise NotOpenError(f"no hay pestañas de «{query}» abiertas")
+    closed = 0
+    for tab in targets:
+        button = tab.FindFirst(types.TreeScope_Children, button_cond)
+        if button is None:
+            continue
+        try:
+            pattern = button.GetCurrentPattern(types.UIA_InvokePatternId)
+            pattern.QueryInterface(types.IUIAutomationInvokePattern).Invoke()
+            closed += 1
+        except OSError:
+            continue
+    if not closed:
+        raise ActionError("No he podido pulsar el cierre de esas pestañas.")
+    return f"cerradas {closed} pestañas" if closed > 1 else "pestaña cerrada"
+
+
+def _default_device_name(capture: bool) -> str:
+    _com_init()
+    from pycaw.pycaw import AudioUtilities
+
+    device = AudioUtilities.GetMicrophone() if capture else AudioUtilities.GetSpeakers()
+    return AudioUtilities.CreateDevice(device).FriendlyName
+
+
+def _recent_projects(count: int = 3) -> list[str]:
+    from ajustes import PROYECTOS
+
+    def newest(folder: Path) -> float:
+        stamps = [folder.stat().st_mtime]
+        for child in ("CLAUDE.md", "memory", ".git"):
+            try:
+                stamps.append((folder / child).stat().st_mtime)
+            except OSError:
+                pass
+        return max(stamps)
+
+    folders = [p for p in PROYECTOS.iterdir() if p.is_dir() and not p.name.startswith(".")]
+    return [p.name for p in sorted(folders, key=newest, reverse=True)[:count]]
+
+
+def pc_status(what: str) -> str:
+    """«¿Qué micro estoy usando?», «¿por dónde suena?», «¿en qué proyectos trabajo?»."""
+    plain = _plain(what)
+    if any(w in plain for w in ("micro", "grab", "escuch")):
+        return f"Te escucho por {_default_device_name(True)}."
+    if any(w in plain for w in ("altavoz", "auricular", "cascos", "salida", "suena", "sonido")):
+        return f"El sonido sale por {_default_device_name(False)}."
+    if "proyecto" in plain:
+        names = _recent_projects()
+        return "Lo último que has tocado: " + ", ".join(names[:-1]) + f" y {names[-1]}."
+    if "volumen" in plain:
+        level = volume_level()
+        return f"El volumen está al {round(level * 100)} por ciento." if level is not None else "No veo el volumen."
+    raise ActionError(f"No sé mirar «{what}» al momento.")
+
+
 # ── Bloquear ──────────────────────────────────────────────────────────────────
 
 def lock() -> str:
@@ -1231,7 +1419,19 @@ def run(kind: str, value: str = "", text: str = "", where: str = "",
         folder = open_folder(value) if (known_folder(value) or "carpeta" in _plain(value)) else None
         if folder is not None:
             return f"abierta la carpeta {folder.name}"
+        if "carpeta" in _plain(value):  # [Nau] 28/11/2026: cualquier carpeta, por su nombre
+            folder = find_folder(value)
+            _start(str(folder))
+            return f"abierta la carpeta {folder.name}"
         return f"abierto {open_target(value)}"
+    if kind == "codigo":
+        return open_in_code(value)
+    if kind == "pestana":
+        return close_tabs(value)
+    if kind == "contar":
+        return count_files(value, where, open_it)
+    if kind == "estado":
+        return pc_status(value)
     if kind == "carpeta":
         return make_folder(value, where)
     if kind == "archivo":

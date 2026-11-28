@@ -20,6 +20,14 @@ contactos_whatsapp = ''
 # Usa el .exe, no claude.cmd: el .cmd rompe las comillas del prompt de sistema.
 claude_exe = ''
 
+# Opcional: cómo hablas, si tu acento hace que Whisper escriba cosas raras. El cerebro de voz
+# lo usa para entender la transcripción. Vacío: no se usa.
+acento = ""
+# p. ej.: acento = """Sesea (sale «sierra» por «cierra») y aspira la s final («lo do» = «los dos»)."""
+
+# Opcional: palabras que Whisper debe esperar (nombres de tu zona, palabras que dices mucho)
+vocabulario_voz = ""
+
 # Ciudad del tiempo que muestra el HUD (Open-Meteo, no necesita clave)
 [ciudad]
 nombre = "Madrid"

@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import http.server
 import json
+import re
 import secrets
 import sys
 import threading
@@ -29,6 +30,7 @@ TOKEN_FILES = ("google.json", "gcalendar.json")
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 CALENDAR = "https://www.googleapis.com/calendar/v3/calendars/primary/events"
+CALENDAR_LIST_PRIMARY = "https://www.googleapis.com/calendar/v3/users/me/calendarList/primary"
 GMAIL_SEND = "https://gmail.googleapis.com/gmail/v1/users/me/messages/send"
 PEOPLE = "https://people.googleapis.com/v1"
 REDIRECT_PORT = 8789
@@ -176,13 +178,67 @@ def when_text(start: dict) -> str:
     return f"el {DAY_NAMES[day.weekday()]} {day.day}, todo el día"
 
 
-def add_event(title: str, start: str, end: str = "", place: str = "") -> dict:
+REMINDER_UNITS = {"m": 1, "min": 1, "h": 60, "d": 1440, "s": 10080}  # s = semana
+MAX_REMINDERS = 5  # lo que admite Google Calendar
+
+
+def parse_reminders(text: str) -> list[int] | None:
+    """[Nau] 28/11/2026: «1d,1h», «2h 30m», «1440» → minutos antes ([1440, 60]).
+    «ninguno» → [] (sin avisos). Vacío → None (no tocar los avisos)."""
+    text = text.strip().casefold()
+    if not text:
+        return None
+    if text in ("ninguno", "ninguna", "no", "sin", "0", "nada"):
+        return []
+    minutes: list[int] = []
+    for piece in re.split(r"[,;\s]+", text):
+        match = re.fullmatch(r"(\d+)\s*([a-z]*)", piece)
+        if not match:
+            raise GoogleError(f"No entiendo el aviso «{piece}».")
+        unit = match.group(2) or "m"
+        if unit not in REMINDER_UNITS:
+            raise GoogleError(f"No entiendo el aviso «{piece}».")
+        minutes.append(int(match.group(1)) * REMINDER_UNITS[unit])
+    unique = sorted(set(minutes), reverse=True)
+    if len(unique) > MAX_REMINDERS:
+        raise GoogleError(f"Google solo admite {MAX_REMINDERS} avisos por evento.")
+    return unique
+
+
+def reminders_body(minutes: list[int]) -> dict:
+    """Avisos solo por notificación (Nau no quiere correos de aviso)."""
+    return {"useDefault": False,
+            "overrides": [{"method": "popup", "minutes": m} for m in minutes]}
+
+
+def reminders_text(minutes: list[int]) -> str:
+    """[1440, 60] → «un día antes y una hora antes»."""
+    if not minutes:
+        return "sin avisos"
+
+    def one(value: int) -> str:
+        for size, single, plural in ((10080, "una semana", "semanas"), (1440, "un día", "días"),
+                                     (60, "una hora", "horas")):
+            if value % size == 0:
+                count = value // size
+                return single if count == 1 else f"{count} {plural}"
+        return f"{value} minutos"
+
+    parts = [one(m) for m in minutes]
+    joined = parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " y " + parts[-1]
+    return f"aviso {joined} antes" if len(parts) == 1 else f"avisos {joined} antes"
+
+
+def add_event(title: str, start: str, end: str = "", place: str = "",
+              reminders: list[int] | None = None) -> dict:
     """Crea un evento. Sin hora (solo '2026-11-28') es de todo el día; sin fin, dura 1 hora."""
     if not title.strip() or not start.strip():
         raise GoogleError("Falta el título o la fecha del evento.")
     body: dict = {"summary": title.strip()}
     if place.strip():
         body["location"] = place.strip()
+    if reminders is not None:
+        body["reminders"] = reminders_body(reminders)
     if "T" not in start:
         first = datetime.fromisoformat(start.strip()).date()
         last = datetime.fromisoformat(end.strip()).date() if end.strip() else first
@@ -205,7 +261,9 @@ def find_events(text: str, day: str = "", days: int = 14) -> list[dict]:
     span = 1 if day.strip() else days
     query = urllib.parse.urlencode({"timeMin": first.isoformat(),
                                     "timeMax": (first + timedelta(days=span)).isoformat(),
-                                    "singleEvents": "true", "orderBy": "startTime", "maxResults": 50})
+                                    "singleEvents": "true", "orderBy": "startTime",
+                                    # [Nau] 28/11/2026: 50 no llegaba a 90 días (cambiar un evento)
+                                    "maxResults": 250})
     items = api("GET", f"{CALENDAR}?{query}").get("items", [])
     scored = [(_similarity(text, e.get("summary", "")), e) for e in items]
     best = max((s for s, _e in scored), default=0.0)
@@ -214,6 +272,47 @@ def find_events(text: str, day: str = "", days: int = 14) -> list[dict]:
 
 def delete_event(event_id: str) -> None:
     api("DELETE", f"{CALENDAR}/{urllib.parse.quote(event_id)}")
+
+
+def patch_event(event_id: str, changes: dict) -> dict:
+    """[Nau] 28/11/2026: cambia solo esos campos del evento (avisos, hora, título, lugar)."""
+    return api("PATCH", f"{CALENDAR}/{urllib.parse.quote(event_id)}", changes)
+
+
+def moved_times(event: dict, start: str, end: str = "") -> dict:
+    """Nueva hora del evento. Sin fin, conserva lo que duraba."""
+    old_start, old_end = event.get("start", {}), event.get("end", {})
+    if "T" not in start:
+        first = datetime.fromisoformat(start.strip()).date()
+        if end.strip():
+            last = datetime.fromisoformat(end.strip()).date() + timedelta(days=1)
+        elif "date" in old_start and "date" in old_end:
+            last = first + (datetime.fromisoformat(old_end["date"]) - datetime.fromisoformat(old_start["date"]))
+        else:
+            last = first + timedelta(days=1)
+        return {"start": {"date": first.isoformat()}, "end": {"date": last.isoformat()}}
+    begin = _local(start)
+    if end.strip():
+        finish = _local(end)
+    elif "dateTime" in old_start and "dateTime" in old_end:
+        finish = begin + (datetime.fromisoformat(old_end["dateTime"]) - datetime.fromisoformat(old_start["dateTime"]))
+    else:
+        finish = begin + timedelta(hours=1)
+    return {"start": {"dateTime": begin.isoformat()}, "end": {"dateTime": finish.isoformat()}}
+
+
+def current_reminders(event: dict) -> dict:
+    """Los avisos tal como están, para poder deshacer el cambio."""
+    return event.get("reminders") or {"useDefault": True}
+
+
+def reminder_minutes(event: dict) -> list[int]:
+    """Minutos de los avisos que tiene ahora (los del calendario si usa los de siempre)."""
+    current = current_reminders(event)
+    items = current.get("overrides", [])
+    if current.get("useDefault"):
+        items = api("GET", CALENDAR_LIST_PRIMARY).get("defaultReminders", [])
+    return sorted({int(item["minutes"]) for item in items if "minutes" in item}, reverse=True)
 
 
 def recreate_event(event: dict) -> dict:

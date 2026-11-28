@@ -34,8 +34,15 @@ try {
     $processes = Get-CimInstance Win32_Process -Filter "Name LIKE 'python%'"
 
     # 1. API de Jarvis
-    if (-not (Test-Api)) {
-        $servers = $processes | Where-Object { $_.CommandLine -match 'openjarvis\.cli serve' }
+    $apiOk = Test-Api
+    # [Nau] 28/11/2026: la lista se vuelve a leer tras esperar a la API (hasta 25 s): al encender,
+    # el arranque lanzaba la API justo entonces y el vigilante abría una segunda (puerto ocupado)
+    $servers = Get-CimInstance Win32_Process -Filter "Name LIKE 'python%'" |
+        Where-Object { $_.CommandLine -match 'openjarvis\.cli serve' }
+    $starting = $servers | Where-Object { $_.CreationDate -gt (Get-Date).AddSeconds(-180) }
+    if (-not $apiOk -and $starting) {
+        Write-Log 'La API está arrancando: espero a la próxima vuelta'
+    } elseif (-not $apiOk) {
         if ($servers) {
             Write-Log 'La API no responde: reinicio el servidor'
             $servers | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }

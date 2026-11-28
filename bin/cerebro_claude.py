@@ -26,7 +26,7 @@ from collections import deque
 from collections.abc import Iterator
 from pathlib import Path
 
-from ajustes import PERFIL, USUARIO, claude_exe
+from ajustes import ACENTO, PERFIL, USUARIO, claude_exe
 
 log = logging.getLogger("escucha.cerebro")
 
@@ -62,6 +62,7 @@ fechas como los diría una persona.
 - La transcripción de la voz puede tener errores: interpreta lo más probable y pide que repita \
 solo si de verdad no se entiende. Una frase corta que suena a orden mal oída es esa orden \
 («Pobre música», «Pom música» = «Pon música»; «para la música», «siguiente»…): hazla, no la comentes.
+{f"- Cómo habla {USUARIO}, y por eso cómo sale en la transcripción: {ACENTO} Entiéndelo sin corregirle ni comentarlo y escribe en las marcas la palabra bien escrita." if ACENTO else ""}
 - No acabes cada respuesta con una pregunta. Cada mensaje de {USUARIO} trae entre corchetes la fecha \
 y hora exactas del PC: úsalas directamente. Entre corchetes también pueden llegar notas del \
 sistema (tareas terminadas, memoria de otras conversaciones): tenlas en cuenta sin leerlas.
@@ -90,13 +91,28 @@ son opcionales); [[accion nota "texto"]] (apunta algo en sus notas); [[accion bu
 archivo"]] (lo busca y lo abre); [[accion reciente foto|video|documento|pdf|audio --en carpeta]] \
 (abre lo último que guardó: «abre la última foto», «el último PDF de Descargas»); [[accion \
 captura]] (captura de pantalla); [[accion copiar "texto"]] (al portapapeles); \
+[[accion codigo "carpeta o proyecto"]] («ábreme la carpeta de trabajo de Jarvis en Visual Studio \
+Code», «abre el proyecto LinkedIn en VS Code»: abre VS Code con esa carpeta; sin nombre, VS Code \
+solo); [[accion pestana "título"]] (cierra en Chrome las pestañas cuyo título se parece: «cierra \
+las pestañas de Skool»); [[accion contar pdf --en descargas --abrir]] («¿cuántos PDF hay en \
+Descargas?», «¿cuál es el más grande?»; tipo: pdf, foto, video, documento, audio o una \
+extensión; --abrir abre el más grande); [[accion estado "micro|altavoz|proyectos|volumen"]] \
+(«¿qué micro estoy usando?», «¿por dónde suena?», «¿en qué proyectos he trabajado?»); \
+[[accion leer_whatsapp "quién"]] («¿qué me ha dicho Luis?», «¿le llegó mi mensaje a Ana?»: \
+lee los últimos mensajes de ese chat); \
 [[accion borrar "nombre del archivo o carpeta" --en carpeta]] (lo manda a TU papelera, se puede \
 recuperar; --en opcional); [[accion recuperar "nombre"]] (lo saca de tu papelera; sin nombre, lo \
 último); [[accion deshacer]] («deshaz eso», «vuelve atrás»: deshace lo último que hiciste); \
 [[accion agendar "título" --inicio 2026-11-28T17:00 --fin 2026-11-28T18:00 --lugar "sitio"]] \
 (añade un evento a su calendario; fechas de aquí en ese formato calculadas con la fecha de \
 [Ahora]; sin hora, --inicio 2026-11-28 es todo el día; --fin y --lugar opcionales, sin --fin dura \
-una hora); [[accion desagendar "título" --dia 2026-11-28]] (quita un evento; --dia opcional); \
+una hora; con --avisos 1d,1h lo crea ya con esos avisos); [[accion evento "título" --dia \
+2026-12-03 --avisos 1d,1h --inicio 2026-12-03T09:00 --titulo "nuevo" --lugar "sitio"]] (CAMBIA un \
+evento que ya existe: avisos —«ponle una alerta un día antes» = --avisos 1d; los avisos que \
+escribas sustituyen a todos los que tenía, siempre por notificación; «quita los avisos» = \
+--avisos ninguno; «añade otro aviso dos horas antes» = --avisos +2h, que conserva los que \
+tenía—, hora, título o lugar; pon solo lo que cambia y --dia si lo sabes); \
+[[accion desagendar "título" --dia 2026-11-28]] (quita un evento; --dia opcional); \
 [[accion rutina "nombre"]] (repite una rutina guardada: «modo estudio»); [[accion guardar_rutina \
 "nombre"]] («guarda esto como modo estudio»: guarda lo hecho en esta conversación).
 WhatsApp y correo también son al momento: [[accion whatsapp "a quién" --texto 'mensaje']] y \
@@ -105,11 +121,15 @@ como lo diría {USUARIO}, en su nombre y sin firmar como Jarvis. Para whatsapp, 
 desagendar NO digas «Enseguida, señor.»: escribe SOLO la marca; el sistema le lee a {USUARIO} \
 qué va a enviar o quitar y lo hace cuando él diga que sí (tú no ves ese «sí»). Si en vez de sí \
 corrige algo («cámbialo a…»), vuelve a escribir la marca con el cambio. Si el sistema te avisa de \
-que un envío se hizo, no lo repitas. Para borrar, agendar, recuperar, deshacer y las rutinas el \
+que un envío se hizo, no lo repitas. «Abre WhatsApp» (o cualquier app) es [[accion abrir \
+"WhatsApp"]], no un mensaje. Para borrar, agendar, evento, contar, estado, leer_whatsapp, \
+recuperar, deshacer y las rutinas el \
 sistema dice el resultado: tú solo «Enseguida, señor.» y la marca. \
 Nunca escribas una marca que {USUARIO} no haya pedido. Solo va con «encargar» lo que estas no \
-cubren: Notion, leer correos o WhatsApps, el navegador más allá de abrir una web, cambiar \
-archivos que ya existen, programas largos o en un proyecto, varios pasos.
+cubren: Notion, leer correos, el navegador más allá de abrir una web o cerrar pestañas, cambiar \
+archivos que ya existen, trabajo dentro de un proyecto, varios pasos. Si una petición se puede \
+hacer con marcas (aunque sean varias seguidas), usa SIEMPRE las marcas: {USUARIO} quiere que todo \
+sea al momento.
 
 Herramientas (solo puedes ejecutar estas órdenes con Bash; cualquier otra se deniega):
 - Agenda de Google Calendar (solo lectura): {TOOL_CMD} agenda --desde N --dias N \
@@ -215,6 +235,11 @@ class ActionFilter:
             return []
         tail = rest[end + 2:]
         return [("accion", rest[2:end].strip())] + ([("texto", tail)] if tail.strip() else [])
+
+
+def _is_ack(text: str) -> bool:
+    """¿Lo dicho es solo el «Enseguida, señor.» que va antes de una acción?"""
+    return re.fullmatch(r"\s*enseguida,?\s*señor\.?\s*", text, re.IGNORECASE) is not None
 
 
 def _task_launched(event: dict, task_calls: set[str]) -> bool:
@@ -498,16 +523,24 @@ class ClaudeBrain:
         muted = False
         actions = ActionFilter()
 
+        # [Nau] 28/11/2026: al repetir un turno cortado DESPUÉS de decir «Enseguida, señor.»,
+        # el texto no se vuelve a decir (quiet) pero sus marcas sí se hacen
+        quiet = False
+        ran_marker = False
+        said: list[str] = []
+
         def pieces(items: list[tuple[str, str]]) -> Iterator[str]:
-            nonlocal has_text
+            nonlocal has_text, ran_marker
             for kind, value in items:
                 if kind == "texto":
-                    if value and not muted:
+                    if value and not muted and not quiet:
                         has_text = True
+                        said.append(value)
                         yield value
                     continue
                 if has_text:
                     yield FLUSH  # «Enseguida, señor.» suena ya, mientras se hace la acción
+                ran_marker = True
                 extra = self._run_marker(value, order)
                 if extra:
                     has_text = True
@@ -526,13 +559,20 @@ class ClaudeBrain:
             kind = event.get("type")
             if kind == "result":
                 if (event.get("is_error") and event.get("subtype") == "error_during_execution"
-                        and not has_text and not retried and message and self._session is not None
-                        and self._cuts == cuts_at_start):
+                        and not retried and message and self._session is not None
+                        and self._cuts == cuts_at_start and not ran_marker and not task_calls
+                        and (not has_text or _is_ack("".join(said)))):
                     # [Nau] 27/11/2026: un corte pensado para otro turno ha cortado este (22:02 del
                     # 26/11: «error de Claude Code: None» y salto a Haiku). Se repite una vez en el
                     # mismo cerebro, que conserva la conversación.
-                    log.warning("Cerebro: turno cortado sin querer; lo repito")
+                    # [Nau] 28/11/2026: también si ya había dicho «Enseguida, señor.» pero la
+                    # acción no llegó a hacerse (15:36 del 28/11: el evento no se creó). Entonces
+                    # se repite callado: solo se hacen sus marcas.
+                    log.warning("Cerebro: turno cortado sin querer; lo repito%s",
+                                " en silencio (ya había hablado)" if has_text else "")
                     retried = True
+                    quiet = quiet or has_text
+                    actions = ActionFilter()
                     turn = self._session.send(message)
                     continue
                 if event.get("is_error"):

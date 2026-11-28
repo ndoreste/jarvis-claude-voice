@@ -43,8 +43,8 @@ def run_action(args: argparse.Namespace, order: str = "", spec: str = "") -> tup
         _log_action(args.tipo, f"fallo: {exc!r}"[:300])
         return "fallo", str(exc) if isinstance(exc, ActionError) else "fallo técnico"
     # [Nau] 26/11/2026: «cerrado» = nada que cerrar → se dice al momento (antes, tarea de ~15 s)
-    _log_action(args.tipo, f"{outcome}: {text}"[:300] if args.tipo not in ("whatsapp", "correo")
-                else outcome)
+    _log_action(args.tipo, f"{outcome}: {text}"[:300]
+                if args.tipo not in ("whatsapp", "correo", "leer_whatsapp") else outcome)
     return outcome, text
 
 
@@ -134,7 +134,11 @@ def build_parser() -> argparse.ArgumentParser:
                                          "captura", "copiar",
                                          # [Nau] 27/11/2026 (acciones_voz.py)
                                          "borrar", "recuperar", "deshacer", "whatsapp", "correo",
-                                         "agendar", "desagendar", "rutina", "guardar_rutina"])
+                                         "agendar", "desagendar", "rutina", "guardar_rutina",
+                                         # [Nau] 28/11/2026: cambiar un evento (avisos, hora…),
+                                         # VS Code, pestañas, contar archivos, estado, leer WhatsApp
+                                         "evento", "codigo", "pestana", "contar", "estado",
+                                         "leer_whatsapp"])
     action.add_argument("valor", nargs="?", default="")
     action.add_argument("--texto", default="", help="Contenido del archivo o texto a copiar")
     action.add_argument("--en", default="", help="Carpeta: escritorio, descargas, un proyecto…")
@@ -144,7 +148,9 @@ def build_parser() -> argparse.ArgumentParser:
     action.add_argument("--inicio", default="", help="Evento: 2026-11-28T17:00 (o solo la fecha)")
     action.add_argument("--fin", default="", help="Evento: fin (sin él, dura 1 hora)")
     action.add_argument("--lugar", default="", help="Evento: lugar")
-    action.add_argument("--dia", default="", help="Quitar evento: el día (2026-11-28)")
+    action.add_argument("--dia", default="", help="Quitar o cambiar evento: el día (2026-11-28)")
+    action.add_argument("--avisos", default="", help="Evento: avisos antes, «1d,1h» o «ninguno»")
+    action.add_argument("--titulo", default="", help="Cambiar evento: título nuevo")
     return parser
 
 

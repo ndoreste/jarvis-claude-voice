@@ -59,6 +59,7 @@ from eco_aec import EchoCanceller
 from microfono import FRAME, SAMPLE_RATE, Microphone, MicUnavailable
 from respuesta import Answer, speech_chunks
 from trabajador_claude import ensure_running as ensure_worker
+from trabajador_claude import prewarm_recent_project
 
 ROOT = Path(__file__).resolve().parent.parent
 LOG_PATH = ROOT / "data" / "escucha.log"
@@ -163,15 +164,26 @@ ADDRESS_QUESTION = "¿Es a mí, señor?"
 ADDRESS_NO_REPLY = "Entendido, señor."
 ADDRESS_QUIET_S = 20.0  # tras preguntar, no vuelve a preguntar en este rato
 ADDRESS_ANSWER_S = 10.0  # lo que diga en este rato tras la pregunta es la respuesta (va para él)
-ADDRESS_FOLLOW_S = 10.0  # si empieza a hablar en este rato tras su respuesta, va para él
+ADDRESS_FOLLOW_S = 15.0  # si empieza a hablar en este rato tras su respuesta, va para él (28/11: 10 → 15)
 # Órdenes que van para Jarvis aunque no lleven su nombre (is_order); sin «mira» ni «dime»,
 # que se dicen mucho a otras personas
 ORDER_VERBS = {"mandame", "mandale", "manda", "envia", "enviale", "enviame", "pon", "ponme",
                "ponle", "quita", "quitame", "abre", "abreme", "cierra", "cierrame", "agenda",
                "agendame", "apunta", "apuntame", "borra", "borrame", "recupera", "deshaz", "crea",
                "creame", "busca", "buscame", "sube", "baja", "pausa", "guarda", "escribele",
-               "reproduce", "silencia", "bloquea", "copia", "anota", "anotame"}
+               "reproduce", "silencia", "bloquea", "copia", "anota", "anotame",
+               # [Nau] 28/11/2026: «Cámbialo a un día antes» se perdió (se tomó por eco)
+               "cambia", "cambialo", "cambiale", "cambiame", "mueve", "muevelo", "anade",
+               "anademe", "anadele", "ponlo", "ponla", "quitalo", "quitale", "leeme",
+               "agregale", "agrega", "renombra"}
 ORDER_LEADS = {"oye", "vale", "y", "ahora", "bueno", "venga", "tambien", "luego", "porfa"}
+# [Nau] 28/11/2026: «¿Puedes ponerle una prealerta…?», «Quiero que me pongas…» también son
+# órdenes para él: tras estas palabras, un verbo de los suyos (por su raíz)
+POLITE_LEADS = {"puedes", "podrias", "quiero", "quisiera", "necesito", "que", "me", "por", "favor"}
+ORDER_STEMS = ("pon", "pong", "quit", "cambi", "añad", "anad", "agreg", "mand", "envi", "abr",
+               "cierr", "cerr", "agend", "apunt", "borr", "recuper", "busc", "sub", "baj",
+               "guard", "escrib", "reproduc", "silenci", "bloque", "copi", "anot", "muev",
+               "mov", "renombr", "le")
 JUNK_TURNS_MAX = 2  # frases de ruido seguidas que no cierran la conversación
 YES_WORDS = {"si", "claro", "exacto", "correcto", "afirmativo", "efectivamente", "eso", "obvio"}
 NO_REPLY = re.compile(r"^(?:no|nada|tranquilo|olvidalo|dejalo|da igual|era otra|hablaba con)\b")
@@ -384,6 +396,14 @@ def transcribe(pcm: np.ndarray, model: str = "") -> str:
     return drop_repetition(str(json.loads(body).get("text", "")).strip())
 
 
+def private_for_log(reply: str) -> str:
+    """[Nau] 28/11/2026: los WhatsApp que Jarvis lee en voz alta («Lo último con Luis. Luis,
+    hace 2 horas: «…»») no se guardan en el log: solo se quita el texto entre comillas."""
+    if "Lo último con " in reply or re.search(r"(?:te dijo|le dijiste) [^:]{0,40}: «", reply):
+        return re.sub(r"«[^»]*»", "«…»", reply)
+    return reply
+
+
 def drop_repetition(text: str) -> str:
     """[Nau] Quita los bucles de Whisper («no, no, no…» ×200); '' si la frase era solo eso.
     Por privacidad solo se registra cuántas palabras se han quitado."""
@@ -538,7 +558,9 @@ def is_stop_order(heard: str, said: str) -> bool:
     de lo que Jarvis está diciendo («para» también es una preposición)? El nombre no cuenta:
     Whisper tiende a escribir «Jarvis» con el eco (lo empuja la palabra clave)."""
     said_words = {_plain(w) for w in re.findall(r"[\w']+", said)}
-    return any(_plain(w) in STOP_WORDS - said_words for w in re.findall(r"[\w']+", heard))
+    said_keys = {sound_key(w) for w in said_words}
+    return any(sounds_in(_plain(w), STOP_WORDS) and _plain(w) not in said_words
+               and sound_key(w) not in said_keys for w in re.findall(r"[\w']+", heard))
 
 
 def is_only_stop(text: str) -> bool:
@@ -1037,7 +1059,7 @@ def deliver(stream: Microphone, messages: list[dict], text: str, answer: Answer,
         BRAIN.note(INTERRUPTED_BRAIN_NOTE)
     reply = answer.text
     log.info("Jarvis (%s, %.1f s)%s: %s", answer.source, latency or 0.0,
-             " [interrumpido]" if heard else "", reply)
+             " [interrumpido]" if heard else "", private_for_log(reply))
     if recalled:
         messages.append(recalled)
     messages.append({"role": "user", "content": text})
@@ -1058,6 +1080,12 @@ def is_own_echo(heard: str, said: str) -> bool:
     said_words = [_plain(w) for w in re.findall(r"[\w']+", said)]
     if not heard_words or len(said_words) < len(heard_words):
         return False
+    # [Nau] 28/11/2026: una orden suya cuyo verbo Jarvis no estaba diciendo no es eco
+    # («Cámbialo a un día antes» se parecía a «…un día antes…» y se perdió)
+    if is_order(heard):
+        verb = next((w for w in heard_words if w not in ORDER_LEADS), "")
+        if verb and verb not in said_words:
+            return False
     target = " ".join(heard_words)
     size = len(heard_words)
     return any(
@@ -1107,7 +1135,16 @@ def is_order(text: str) -> bool:
     words = [_plain(w) for w in re.findall(r"[\w']+", text)]
     while words and words[0] in ORDER_LEADS:
         words = words[1:]
-    return len(words) >= 2 and words[0] in ORDER_VERBS
+    # [Nau] 28/11/2026: con seseo («Sierra la música» = «Cierra la música»)
+    if len(words) >= 2 and sounds_in(words[0], ORDER_VERBS):
+        return True
+    polite = False
+    while words and words[0] in POLITE_LEADS:
+        polite, words = True, words[1:]
+    # «le» solo como raíz de «leer/léeme», no el pronombre suelto
+    return (polite and len(words) >= 2 and words[0] != "le"
+            and (words[0].startswith(ORDER_STEMS)
+                 or sound_key(words[0]).startswith(tuple(sound_key(s) for s in ORDER_STEMS))))
 
 
 def addresses_jarvis(text: str) -> bool:
@@ -1140,13 +1177,15 @@ def screen_addressee(stream: Microphone, messages: list[dict], text: str,
             _addressee.ignore_others = True
             log.info("No era para mí: sigo a lo mío y no pregunto más hasta que acabe")
             return None, speak_short(stream, ADDRESS_NO_REPLY)
-        if words and words[0] in YES_WORDS:
+        if words and sounds_in(words[0], YES_WORDS):
             log.info("Sí era para mí")
             _addressee.asked_at = 0.0  # confirmado: la siguiente frase sin nombre se vuelve a preguntar
             return (f"{pending} {text}" if len(content) >= 2 else pending), None
         # [Nau] 26/11/2026: lo que contesta justo después de la pregunta va para él aunque no
         # sea «sí» (repitió «Pon música» y se ignoraba durante 20 s)
-        if time.monotonic() - _addressee.asked_at <= ADDRESS_ANSWER_S:
+        # [Nau] 28/11/2026: desde que EMPIEZA a contestar (una respuesta larga acababa a los
+        # 11 s y se perdía: «puedes ponerle una prealerta…»)
+        if (spoke_at if spoke_at is not None else time.monotonic()) - _addressee.asked_at <= ADDRESS_ANSWER_S:
             log.info("Me contesta a «¿Es a mí?»: era para mí")
             _addressee.asked_at = 0.0
             return text, None
@@ -1350,7 +1389,9 @@ def task_announcement(task: dict) -> tuple[str, dict]:
                 f"sesion=\"{session}\", confirmado=true y tarea=\"Sí, adelante, hazlo.\". "
                 "Si dice que no o duda, no la llames y díselo.")
     else:
-        text = f"Ya está, señor. {result}"
+        # [Nau] 28/11/2026: «Ya está, señor. Ya está: la videollamada…» → sin el segundo
+        body = re.sub(r"^(?:ya está|listo|hecho)(?:,? señor)?\s*[:,.]\s*", "", result, flags=re.IGNORECASE)
+        text = f"Ya está, señor. {body[:1].upper() + body[1:] if body else ''}".strip()
         note = f"Has terminado en segundo plano la tarea «{order}»: {fact}."
     if session:
         note += (f" Si {USUARIO} quiere cambiar o seguir con esa tarea, vuelve a encargarla "
@@ -1463,9 +1504,15 @@ def conversation(stream: Microphone, model: str, first_question: str = "",
             if heard is None:
                 heard = announce_tasks(stream, messages, finished_tasks())
             _end.goodbye = False
-            keep_going, heard = handle_turn(stream, messages, model, FOLLOW_UP_S, heard)
-            if not keep_going and not _end.goodbye and tasks_in_progress():
+            if heard is None and tasks_in_progress():
+                # [Nau] 28/11/2026: con una tarea en marcha se escucha a ratos cortos y se mira
+                # si ha acabado; antes esperaba los 40 s de FOLLOW_UP_S y el resultado de
+                # LinkedIn (hecho en 10 s) llegó 34 s tarde, ya con la charla cerrada
                 keep_going, heard = wait_for_tasks(stream, messages, model)
+            else:
+                keep_going, heard = handle_turn(stream, messages, model, FOLLOW_UP_S, heard)
+                if not keep_going and not _end.goodbye and tasks_in_progress():
+                    keep_going, heard = wait_for_tasks(stream, messages, model)
             if not keep_going:
                 break
         winsound.Beep(440, 120)
@@ -1478,6 +1525,31 @@ def conversation(stream: Microphone, model: str, first_question: str = "",
 def _plain(word: str) -> str:
     decomposed = unicodedata.normalize("NFD", word.lower())
     return "".join(c for c in decomposed if unicodedata.category(c) != "Mn")
+
+
+def sound_key(word: str) -> str:
+    """[Nau] 28/11/2026: la palabra tal como suena con seseo, para comparar órdenes.
+    Seseo (ce/ci/z = s: «sierra» = «cierra»), yeísmo (ll = y), b = v, h muda y la s final
+    aspirada («vamo» = «vamos»). Whisper escribe a veces lo que oye, no lo que quiere decir."""
+    w = _plain(word)
+    w = re.sub(r"c(?=[ei])", "s", w).replace("z", "s")
+    w = w.replace("ll", "y").replace("v", "b")
+    w = re.sub(r"(?<!c)h", "", w)  # la h no suena (la de «ch» sí cuenta)
+    return w[:-1] if len(w) > 3 and w.endswith("s") else w
+
+
+_SOUND_KEYS: dict[int, set[str]] = {}
+
+
+def sounds_in(word: str, vocabulary: set[str]) -> bool:
+    """¿Es esta palabra (ya en _plain) una de las del vocabulario, aunque Whisper la haya
+    escrito con s en vez de c o z?"""
+    if word in vocabulary:
+        return True
+    keys = _SOUND_KEYS.get(id(vocabulary))
+    if keys is None:
+        keys = _SOUND_KEYS[id(vocabulary)] = {sound_key(v) for v in vocabulary}
+    return sound_key(word) in keys
 
 
 def _consonant_skeleton(word: str) -> str:
@@ -1608,7 +1680,7 @@ def rejoin_by_name(text: str) -> str | None:
 
 def _is_short_order(rest: str) -> bool:
     """[Nau] 26/11/2026: «Pausa, Jarvis» es una orden, no solo una llamada (saludaba)."""
-    return _plain(rest.strip(" ,.;:!?¡¿")) in SHORT_ORDERS
+    return sounds_in(_plain(rest.strip(" ,.;:!?¡¿")), SHORT_ORDERS)
 
 
 def _name_opens(words: list[re.Match]) -> bool:
@@ -1823,7 +1895,11 @@ def listen(stream: Microphone, wake: Model, model_name: str) -> None:
         # empiece al momento (se apaga solo tras 15 min sin tareas)
         try:
             ensure_worker()
-        except OSError:
+            # [Nau] 28/11/2026: y el del proyecto en el que trabajó hace poco, ya caliente
+            warmed = prewarm_recent_project()
+            if warmed:
+                log.info("Trabajador del proyecto reciente listo (%s)", warmed)
+        except (OSError, ValueError):
             log.exception("No arranca el trabajador de tareas")
         # [Nau] 26/11/2026: la música baja mientras conversa (se le oye y no se confunde)
         if duck_media():

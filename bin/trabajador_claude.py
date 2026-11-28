@@ -6,9 +6,12 @@ empezar y sin recordar la anterior. Ahora una sola sesión de Claude Code se que
 «trabajador»: empiezan al momento y recuerda lo que acaba de hacer («cierra la pestaña que
 abriste»). Escribe el resultado en el mismo data/tareas/<id>.json, así que el oyente no cambia.
 
-- Un solo trabajador (mutex). Su estado, en data/trabajador.json (pid, sesión, ocupado, latido).
-- Si está ocupado, la tarea nueva va como antes, en un proceso aparte (tarea_claude.py), para
-  no esperar en cola. Las tareas en un proyecto también van aparte (arrancan en su carpeta).
+- Un trabajador por clave (mutex): «general» (data/trabajador.json), «general-2» si el
+  primero está ocupado, y uno por proyecto («p-linkedin», data/trabajador-p-linkedin.json),
+  abierto DENTRO de esa carpeta: carga su CLAUDE.md, su memoria y sus skills (28/11/2026,
+  «que todo sea inmediato»: antes las tareas en un proyecto arrancaban en frío, ~20 s).
+- Como mucho MAX_WORKERS a la vez (RAM). Si no hay hueco, la tarea va como antes, en un
+  proceso aparte (tarea_claude.py).
 - Se cierra solo tras IDLE_EXIT_S sin tareas (libera RAM); el oyente lo despierta al hablarle.
 - Confirmaciones (enviar, borrar, pagar…): igual que en tarea_claude.py, con su misma marca.
 """
@@ -20,6 +23,7 @@ import json
 import logging
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -28,9 +32,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TASKS_DIR = ROOT / "data" / "tareas"
-STATE_FILE = ROOT / "data" / "trabajador.json"
-LOG_FILE = ROOT / "data" / "trabajador.log"
+DATA_DIR = ROOT / "data"
+STATE_FILE = DATA_DIR / "trabajador.json"  # el general (como antes)
+LOG_FILE = DATA_DIR / "trabajador.log"
 MUTEX = "Local\\JarvisTrabajador"
+GENERAL = "general"
+GENERAL_2 = "general-2"
+MAX_WORKERS = 3
+PREWARM_WINDOW_S = 3600  # al despertar, se enciende el del proyecto usado en la última hora
 ERROR_ALREADY_EXISTS = 183
 POLL_S = 0.3
 HEARTBEAT_S = 2.0
@@ -53,13 +62,52 @@ log = logging.getLogger("trabajador")
 
 # ── Lo que usan claude_code.py y el oyente ────────────────────────────────────
 
-def worker_state() -> dict:
-    """Estado del trabajador si está vivo (latido reciente); {} si no."""
+def project_key(folder: Path | str) -> str:
+    """Clave del trabajador de un proyecto: «p-linkedin» (solo letras y números)."""
+    import unicodedata
+
+    plain = unicodedata.normalize("NFKD", Path(folder).name.casefold())
+    return "p-" + (re.sub(r"[^a-z0-9]+", "", plain.encode("ascii", "ignore").decode()) or "x")
+
+
+def state_file(key: str = GENERAL) -> Path:
+    return STATE_FILE if key == GENERAL else DATA_DIR / f"trabajador-{key}.json"
+
+
+def worker_state(key: str = GENERAL) -> dict:
+    """Estado de ese trabajador si está vivo (latido reciente); {} si no."""
     try:
-        state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        state = json.loads(state_file(key).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     return state if time.time() - float(state.get("latido") or 0) < ALIVE_S else {}
+
+
+def live_workers() -> dict[str, dict]:
+    """Todos los trabajadores vivos: {clave: estado}."""
+    found = {}
+    for path in [STATE_FILE, *DATA_DIR.glob("trabajador-*.json")]:
+        key = GENERAL if path == STATE_FILE else path.stem.removeprefix("trabajador-")
+        state = worker_state(key)
+        if state:
+            found[key] = state
+    return found
+
+
+def choose(sesion: str = "", folder: Path | None = None) -> str | None:
+    """[Nau] 28/11/2026: qué trabajador hace la tarea (su clave), o None para hacerla aparte
+    en frío (tarea_claude.py) porque no hay ninguno libre o continúa una sesión ajena."""
+    alive = live_workers()
+    if sesion:
+        return next((k for k, s in alive.items() if s.get("session_id") == sesion and not s.get("ocupado")), None)
+    wanted = [project_key(folder)] if folder is not None else [GENERAL, GENERAL_2]
+    for key in wanted:
+        state = alive.get(key)
+        if state and not state.get("ocupado"):
+            return key
+        if not state and len(alive) < MAX_WORKERS:
+            return key
+    return None
 
 
 def _base_pythonw() -> str:
@@ -70,11 +118,13 @@ def _base_pythonw() -> str:
     return sys.executable
 
 
-def ensure_running() -> None:
-    """Arranca el trabajador si no está (si ya está, el nuevo se cierra solo por el mutex)."""
-    if worker_state():
+def ensure_running(key: str = GENERAL, folder: Path | str | None = None) -> None:
+    """Arranca ese trabajador si no está (si ya está, el nuevo se cierra solo por el mutex)."""
+    if worker_state(key):
         return
-    command = [_base_pythonw(), str(Path(__file__).resolve())]
+    command = [_base_pythonw(), str(Path(__file__).resolve()), "--clave", key]
+    if folder is not None:
+        command += ["--carpeta", str(folder)]
     popen = dict(cwd=str(ROOT), close_fds=True, stdin=subprocess.DEVNULL,
                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
@@ -83,15 +133,38 @@ def ensure_running() -> None:
         subprocess.Popen(command, creationflags=DETACHED, **popen)
 
 
+def prewarm_recent_project() -> str | None:
+    """Al despertar a Jarvis: enciende el trabajador del proyecto de la última tarea en un
+    proyecto si fue hace menos de una hora (así «sigue con lo de LinkedIn» empieza ya)."""
+    newest: tuple[float, str] | None = None
+    cutoff = time.time() - PREWARM_WINDOW_S
+    for path in sorted(TASKS_DIR.glob("*.json"), reverse=True)[:40]:
+        try:
+            task = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        folder, created = task.get("carpeta"), float(task.get("creada") or 0)
+        if folder and created >= cutoff and (newest is None or created > newest[0]):
+            newest = (created, folder)
+    if newest is None or not Path(newest[1]).is_dir():
+        return None
+    key = project_key(newest[1])
+    if not worker_state(key) and len(live_workers()) < MAX_WORKERS:
+        ensure_running(key, newest[1])
+    return key
+
+
 # ── El trabajador ─────────────────────────────────────────────────────────────
 
 class _Session:
     """Una sesión de Claude Code abierta; ask() manda una orden y espera su «result»."""
 
-    def __init__(self) -> None:
+    def __init__(self, folder: Path | None = None) -> None:
         import tarea_claude as t
         from cerebro_claude import _kill_with_parent
 
+        work_dir = folder or t.HOME
+        label = f"Jarvis ({folder.name}): trabajador" if folder else "Jarvis: trabajador"
         command = [
             t.claude_exe(), "-p",
             "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
@@ -100,10 +173,10 @@ class _Session:
             "--add-dir", str(t.HOME),
             "--chrome",
             "--append-system-prompt", t.SYSTEM_PROMPT + WORKER_NOTE,
-            "--name", "Jarvis: trabajador",
+            "--name", label,
         ]
         self.proc = subprocess.Popen(
-            command, cwd=str(t.HOME), env=t.subscription_env(),
+            command, cwd=str(work_dir), env=t.subscription_env(),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW,
         )
@@ -153,7 +226,9 @@ class _Session:
 
 
 class Worker:
-    def __init__(self) -> None:
+    def __init__(self, key: str = GENERAL, folder: Path | None = None) -> None:
+        self.key = key
+        self.folder = folder
         self.session: _Session | None = None
         self.busy = False
         self.started = time.time()
@@ -165,11 +240,13 @@ class Worker:
             return
         self.last_beat = now
         state = {"pid": os.getpid(), "ocupado": self.busy, "latido": now,
-                 "session_id": self.session.session_id if self.session else None}
-        tmp = STATE_FILE.with_suffix(".tmp")
+                 "session_id": self.session.session_id if self.session else None,
+                 "carpeta": str(self.folder) if self.folder else None}
+        target = state_file(self.key)
+        tmp = target.with_suffix(".tmp")
         try:
             tmp.write_text(json.dumps(state), encoding="utf-8")
-            os.replace(tmp, STATE_FILE)
+            os.replace(tmp, target)
         except OSError:
             pass
 
@@ -178,8 +255,13 @@ class Worker:
                 or self.session.tasks_done >= MAX_TASKS_PER_SESSION):
             if self.session is not None:
                 self.session.close()
-            self.session = _Session()
+            self.session = _Session(self.folder)
         return self.session
+
+    def mine(self, task: dict) -> bool:
+        """¿Le toca esta tarea? «trabajador»: True era el general (tareas de antes del 28/11)."""
+        owner = task.get("trabajador")
+        return owner == self.key or (owner is True and self.key == GENERAL)
 
     def next_task(self) -> Path | None:
         """La tarea pendiente más antigua que le toca al trabajador."""
@@ -188,7 +270,7 @@ class Worker:
                 task = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
-            if task.get("trabajador") and task.get("estado") == "pendiente":
+            if self.mine(task) and task.get("estado") == "pendiente":
                 return path
         return None
 
@@ -198,10 +280,12 @@ class Worker:
         task = json.loads(path.read_text(encoding="utf-8"))
         task.update(estado="en_curso", empezada=time.time(),
                     confirmado=t.accept_confirmation(task))
+        if self.folder is not None:
+            task["carpeta"] = str(self.folder)  # para continuarla luego en su carpeta
         t.save(path, task)
         self.busy = True
         self.beat(force=True)
-        log.info("Tarea %s: empiezo", task.get("id"))
+        log.info("[%s] Tarea %s: empiezo", self.key, task.get("id"))
         try:
             session = self.ensure_session()
             event = session.ask(t.prompt_for(task), t.TIMEOUT_S)
@@ -220,7 +304,7 @@ class Worker:
                 self.session = None
         task["terminada"] = time.time()
         t.save(path, task)
-        log.info("Tarea %s: %s en %.1f s", task.get("id"), task.get("estado"),
+        log.info("[%s] Tarea %s: %s en %.1f s", self.key, task.get("id"), task.get("estado"),
                  task["terminada"] - task["empezada"])
         self.busy = False
         self.beat(force=True)
@@ -241,7 +325,7 @@ class Worker:
                 continue
             self.beat()
             time.sleep(POLL_S)
-        log.info("Sin tareas en %d min: me cierro", IDLE_EXIT_S // 60)
+        log.info("[%s] Sin tareas en %d min: me cierro", self.key, IDLE_EXIT_S // 60)
 
 
 def _fields(event: dict) -> dict:
@@ -259,24 +343,39 @@ def _fields(event: dict) -> dict:
     return {**fields, "estado": "hecha", "resultado": text, "confirmar": confirm}
 
 
+def _args(argv: list[str]) -> tuple[str, Path | None]:
+    """--clave general|general-2|p-<proyecto> y --carpeta RUTA (solo los de proyecto)."""
+    key, folder = GENERAL, None
+    for flag, value in zip(argv, argv[1:]):
+        if flag == "--clave" and re.fullmatch(r"[a-z0-9-]{1,40}", value):
+            key = value
+        elif flag == "--carpeta" and Path(value).is_dir():
+            folder = Path(value)
+    if key.startswith("p-") and folder is None:
+        key = GENERAL  # un trabajador de proyecto sin carpeta no tiene sentido
+    return key, folder
+
+
 def main() -> None:
     logging.basicConfig(filename=LOG_FILE, level=logging.INFO, encoding="utf-8",
                         format="%(asctime)s %(levelname)s %(message)s")
+    key, folder = _args(sys.argv[1:])
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    mutex = kernel32.CreateMutexW(None, False, MUTEX)  # noqa: F841 - vive lo que el proceso
+    name = MUTEX if key == GENERAL else f"{MUTEX}-{key}"
+    mutex = kernel32.CreateMutexW(None, False, name)  # noqa: F841 - vive lo que el proceso
     if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
         return
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    worker = Worker()
-    log.info("Trabajador en marcha")
+    worker = Worker(key, folder)
+    log.info("[%s] Trabajador en marcha%s", key, f" en {folder}" if folder else "")
     try:
         worker.run()
     except Exception:  # noqa: BLE001 - se registra; claude_code.py lo vuelve a arrancar
-        log.exception("Fallo inesperado del trabajador")
+        log.exception("[%s] Fallo inesperado del trabajador", key)
     finally:
         if worker.session:
             worker.session.close()
-        STATE_FILE.unlink(missing_ok=True)
+        state_file(key).unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
