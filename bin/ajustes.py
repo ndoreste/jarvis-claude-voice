@@ -35,6 +35,9 @@ CONTACTOS_WHATSAPP: str = str(_SETTINGS.get("contactos_whatsapp") or "").strip()
 # y palabras que Whisper debe esperar (se añaden a su vocabulario inicial)
 ACENTO: str = str(_SETTINGS.get("acento") or "").strip()
 VOCABULARIO_VOZ: str = str(_SETTINGS.get("vocabulario_voz") or "").strip()
+# [Nau] 28/11/2026: entrada de audio sin efectos de Windows donde se escuchan también las
+# palmadas (palmadas.py, RawMicClaps). Vacío: solo por el micro de la voz.
+MICRO_PALMADAS: str = str(_SETTINGS.get("micro_palmadas") or "").strip()
 
 
 def claude_exe() -> str:

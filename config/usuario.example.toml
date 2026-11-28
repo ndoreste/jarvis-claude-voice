@@ -28,6 +28,11 @@ acento = ""
 # Opcional: palabras que Whisper debe esperar (nombres de tu zona, palabras que dices mucho)
 vocabulario_voz = ""
 
+# Opcional: entrada de audio SIN los efectos de Windows donde escuchar también las palmadas
+# (2 = abrir/cerrar la interfaz, 3 = Spotify). Útil si el micro del portátil tiene supresión de
+# ruido, que las borra. Es el principio del nombre de la entrada WDM-KS, p. ej. "Varios micrófonos 2".
+micro_palmadas = ""
+
 # Ciudad del tiempo que muestra el HUD (Open-Meteo, no necesita clave)
 [ciudad]
 nombre = "Madrid"

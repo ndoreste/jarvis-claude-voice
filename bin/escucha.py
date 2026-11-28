@@ -51,13 +51,13 @@ from openwakeword.model import Model
 
 import diario_acciones as diario
 from acciones_pc import ActionError, duck_media, playing_sessions, restore_media
-from ajustes import USUARIO
+from ajustes import MICRO_PALMADAS, USUARIO
 from cerebro_claude import ClaudeBrain
 from escriba_activo import escriba_dictando
 from memoria_voz import RESUME_REQUEST, VoiceMemory
 from eco_aec import EchoCanceller
 from microfono import FRAME, SAMPLE_RATE, Microphone, MicUnavailable
-from palmadas import ClapDetector
+from palmadas import ClapDetector, RawMicClaps
 from respuesta import Answer, speech_chunks
 from trabajador_claude import ensure_running as ensure_worker
 from trabajador_claude import prewarm_recent_project
@@ -342,6 +342,7 @@ CLAP_ACTIONS = {
     3: "spotify",  # lo abre y le da al play (cerrarlo, por ahora, a mano)
 }
 CLAP_COOLDOWN_S = 3.0  # tras una tanda, unos segundos sin hacer caso a más palmadas
+CLAP_NOTES_PER_MIN = 30  # líneas «Palmadas: golpe …» por minuto, como mucho
 # [Nau] Un solo oyente: el vigilante y el arranque de sesión lo lanzaban a la vez (08/11/2026)
 SINGLE_INSTANCE_MUTEX = "Local\\JarvisEscucha"
 ERROR_ALREADY_EXISTS = 183
@@ -1795,6 +1796,7 @@ class ConversationThread:
 
 
 _thread = ConversationThread()
+RAW_CLAPS = RawMicClaps(MICRO_PALMADAS)  # [Nau] palmadas también por el micro sin filtro
 
 
 def onset_ratio(segment: np.ndarray) -> float:
@@ -1825,16 +1827,17 @@ def _run_clap_action(count: int) -> None:
     log.info("Palmadas: %d → %s (%s: %s)", count, what, outcome, text)
 
 
-def on_claps(count: int) -> bool:
+def on_claps(count: int, where: str = "") -> bool:
     """[Nau] 28/11/2026: una tanda de palmadas con Jarvis en espera. True si hizo algo."""
     if count not in CLAP_ACTIONS:
         if count > 1:  # un golpe suelto (la mesa, el teclado) no se apunta
-            log.info("Palmadas: %d, sin acción", count)
+            log.info("Palmadas%s: %d, sin acción", where, count)
         return False
     playing = playing_sessions()
     if playing:  # la batería de una canción no debe abrir nada
-        log.info("Palmadas: %d, ignoradas porque suena %s", count, ", ".join(playing))
+        log.info("Palmadas%s: %d, ignoradas porque suena %s", where, count, ", ".join(playing))
         return False
+    log.info("Palmadas%s: tanda de %d", where, count)
     threading.Thread(target=_run_clap_action, args=(count,), daemon=True, name="palmadas").start()
     return True
 
@@ -1844,6 +1847,7 @@ def listen(stream: Microphone, wake: Model, model_name: str) -> None:
     segmenter = Segmenter()
     claps = ClapDetector()
     claps_quiet_until = 0.0
+    clap_notes_since, clap_notes = 0.0, 0
     peak_rms = 0.0
     last_level_log = time.monotonic()
     last_sound = time.monotonic()
@@ -1878,10 +1882,23 @@ def listen(stream: Microphone, wake: Model, model_name: str) -> None:
             if segmenter.frames:
                 segmenter = Segmenter()
             claps = ClapDetector()
+            RAW_CLAPS.clear()
             continue
-        clap_count = claps.push(frame)
-        if clap_count is not None and now >= claps_quiet_until and on_claps(clap_count):
-            claps_quiet_until = now + CLAP_COOLDOWN_S
+        # [Nau] palmadas por el micro de la voz y por el del portátil sin filtro: la primera
+        # que llegue manda; la otra cae en la pausa de CLAP_COOLDOWN_S
+        clap_counts = [(claps.push(frame), "")]
+        notes = [(note, "") for note in claps.drain_notes()]
+        notes += [(note, " (portátil)") for note in RAW_CLAPS.notes()]
+        clap_counts.append((RAW_CLAPS.take(), " (portátil)"))
+        for note, where in notes:  # medidas de cada golpe, para afinar (sin audio)
+            if now - clap_notes_since > 60:
+                clap_notes_since, clap_notes = now, 0
+            clap_notes += 1
+            if clap_notes <= CLAP_NOTES_PER_MIN:
+                log.info("Palmadas%s: %s", where, note)
+        for clap_count, where in clap_counts:
+            if clap_count is not None and now >= claps_quiet_until and on_claps(clap_count, where):
+                claps_quiet_until = now + CLAP_COOLDOWN_S
         if score >= WAKE_THRESHOLD:
             log.info("Activado por «Hey Jarvis» (%.2f)", score)
             question = ""
@@ -1964,6 +1981,7 @@ def listen(stream: Microphone, wake: Model, model_name: str) -> None:
         wake.reset()
         segmenter = Segmenter()
         claps = ClapDetector()  # el audio de la charla no pasó por él: sin tandas a medias
+        RAW_CLAPS.clear()  # lo que oyó el del portátil durante la charla (su voz, la de Jarvis) no cuenta
         # La conversación lee el micro por su cuenta: sin esto, al acabar una de más de
         # 10 min se tomaba como «silencio digital» y se reabría el micro sin motivo
         last_sound = time.monotonic()
@@ -1982,6 +2000,7 @@ def run() -> None:
     restore_media()  # si el oyente se cayó en plena charla, la música no se queda baja
     wait_for_api()
     threading.Thread(target=warm_up_conversation_stt, daemon=True, name="stt-small").start()
+    RAW_CLAPS.start()
     try:
         BRAIN.start()  # en caliente para la primera pregunta
     except Exception:  # noqa: BLE001 - sin Sonnet, Jarvis contesta con la reserva Haiku
