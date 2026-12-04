@@ -21,7 +21,9 @@ $src = Join-Path $origen 'src'
 # 1. Scripts de Jarvis (sin cachés)
 $bin = Join-Path $repo 'bin'
 Get-ChildItem $bin -File | Remove-Item
-Get-ChildItem (Join-Path $origen 'bin') -File | Copy-Item -Destination $bin
+# Sin copias de seguridad (*.bak-<fecha>): son versiones viejas, sin pasar por el escáner.
+Get-ChildItem (Join-Path $origen 'bin') -File | Where-Object Name -notlike '*.bak*' |
+    Copy-Item -Destination $bin
 
 # 2. Archivos de OpenJarvis que Jarvis cambia (M) o añade (A)
 $overlay = @(

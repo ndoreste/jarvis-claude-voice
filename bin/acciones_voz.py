@@ -21,7 +21,7 @@ import diario_acciones as diario
 from acciones_pc import SpeakError
 
 NEW_KINDS = {"borrar", "recuperar", "deshacer", "whatsapp", "correo", "agendar", "desagendar",
-             "evento", "rutina", "guardar_rutina", "leer_whatsapp"}
+             "evento", "rutina", "guardar_rutina", "leer_whatsapp", "modo_pc"}
 SPOKEN_PC_KINDS = {"contar", "estado"}  # acciones de acciones_pc cuyo resultado se dice
 READBACK_MAX_CHARS = 220  # lo que se lee en voz alta de un mensaje largo antes de enviarlo
 
@@ -137,6 +137,17 @@ def _whatsapp(args: argparse.Namespace, order: str) -> tuple[str, str, None]:
 
     who, chat = whatsapp_voz.resolve(args.valor)
     message = args.texto.strip()
+    if getattr(args, "archivo", "").strip():  # [Nau] 01/12/2026: mandar un archivo
+        path = pc.resolve_file(args.archivo, args.en)
+
+        def send_file() -> str:
+            whatsapp_voz.send_file(chat, path, message)
+            diario.record("whatsapp", f"accion whatsapp {shlex.quote(who)}", f"WhatsApp a {who} ({path.name})", order)
+            return f"Enviado a {who}, señor."
+
+        extra = f" con el texto «{_readback(message)}»" if message else ""
+        return "confirmar", diario.set_pending(
+            f"¿Le mando a {who} por WhatsApp «{path.name}»{extra}?", send_file), None
     if not message:
         raise SpeakError(f"¿Qué le digo a {who}?")
 
@@ -267,6 +278,60 @@ def _routine(args: argparse.Namespace, order: str) -> tuple[str, str, None]:
     return "decir", f"Rutina «{name}» lista: {done} de {len(specs)} acciones.", None
 
 
+PC_MODES = {"vm": ("VM", "modo máquinas virtuales"), "normal": ("Normal", "modo normal")}
+
+
+def pc_mode_key(value: str) -> str:
+    """'vm', 'normal' o '' según lo que dijo («máquinas virtuales», «virtualización», «normal»)."""
+    said = pc._plain(value)
+    if any(w in said for w in ("vm", "maquina", "virtual")):
+        return "vm"
+    return "normal" if "normal" in said else ""
+
+
+def _hypervisor_on() -> bool | None:
+    """True en modo normal (hipervisor de Windows en marcha), False en modo VM, None si no se sabe."""
+    import subprocess
+
+    try:
+        out = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command",
+             "(Get-CimInstance Win32_ComputerSystem).HypervisorPresent"],
+            capture_output=True, text=True, timeout=15, creationflags=0x08000000).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return {"True": True, "False": False}.get(out)
+
+
+def _pc_mode(args: argparse.Namespace, order: str) -> tuple[str, str, None]:
+    """[Nau] 02/12/2026: «pásame el ordenador a modo máquinas virtuales / normal». Lanza el script
+    de modos con -Reiniciar tras el «sí» de voz: Windows pide el «Sí» de administrador y reinicia."""
+    import subprocess
+
+    from ajustes import MODO_PC_SCRIPT
+
+    key = pc_mode_key(args.valor)
+    if not key:
+        raise SpeakError("¿A qué modo, señor: máquinas virtuales o normal?")
+    if not MODO_PC_SCRIPT or not Path(MODO_PC_SCRIPT).exists():
+        raise SpeakError("No encuentro el script que cambia el modo del ordenador.")
+    mode, name = PC_MODES[key]
+    if _hypervisor_on() is (key == "normal"):
+        raise SpeakError(f"El ordenador ya está en {name}, señor.")
+
+    def switch() -> str:
+        subprocess.Popen(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                          MODO_PC_SCRIPT, "-Modo", mode, "-Reiniciar"],
+                         close_fds=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, creationflags=0x08000000)
+        diario.record("modo_pc", f"accion modo_pc {key}", f"PC a {name}", order)
+        return (f"Paso el ordenador a {name}. Acepte el aviso de Windows y se reiniciará "
+                "en quince segundos, señor.")
+
+    return "confirmar", diario.set_pending(
+        f"¿Paso el ordenador a {name}? Se reiniciará: guarde lo que tenga abierto.", switch), None
+
+
 def dispatch(args: argparse.Namespace, order: str = "") -> tuple[str, str, dict | None]:
     """Hace la acción. (resultado, texto, cómo deshacerla o None)."""
     kind = args.tipo
@@ -303,6 +368,8 @@ def dispatch(args: argparse.Namespace, order: str = "") -> tuple[str, str, dict 
         return _edit_event(args)
     if kind == "rutina":
         return _routine(args, order)
+    if kind == "modo_pc":
+        return _pc_mode(args, order)
     return "decir", diario.save_routine(args.valor), None
 
 

@@ -50,14 +50,13 @@ import sounddevice as sd
 from openwakeword.model import Model
 
 import diario_acciones as diario
-from acciones_pc import ActionError, duck_media, playing_sessions, restore_media
-from ajustes import MICRO_PALMADAS, USUARIO
+from acciones_pc import ActionError, duck_media, restore_media
+from ajustes import USUARIO
 from cerebro_claude import ClaudeBrain
 from escriba_activo import escriba_dictando
 from memoria_voz import RESUME_REQUEST, VoiceMemory
 from eco_aec import EchoCanceller
 from microfono import FRAME, SAMPLE_RATE, Microphone, MicUnavailable
-from palmadas import ClapDetector, RawMicClaps
 from respuesta import Answer, speech_chunks
 from trabajador_claude import ensure_running as ensure_worker
 from trabajador_claude import prewarm_recent_project
@@ -119,12 +118,19 @@ BARGE_IN_FRAMES = 4
 BARGE_IN_FRAMES_QUIET = 3  # [Nau] sin eco apreciable (cascos): ~0,25 s, lo que dura un «para»
 BARGE_IN_WINDOW = 6
 BARGE_IN_MIN_RMS = 0.04
+# [Nau] 29/11/2026: con auriculares (eco aprendido bajo) 0,04 era más de 3 veces lo que hace falta
+# para oírle (0,012) y sus interrupciones llegaban a 0,022–0,061 (log del 26 al 29/11): si hablaba
+# un poco más bajo, Jarvis seguía. Con auriculares basta 0,025; con altavoz sigue en 0,04.
+BARGE_IN_MIN_RMS_HEADSET = 0.025
+HEADSET_ECHO_GAIN = 0.06  # eco aprendido por debajo de esto = auriculares (medido ~0,02–0,03)
+BARGE_IN_NEAR = 0.6  # «casi me interrumpe»: tramos por encima del 60 % del umbral (solo para el log)
 # [Nau] 09/11/2026: su propia voz llega al micro (con los BS9655 por Bluetooth, ~0,4 s tarde
 # y hasta al 34 % del nivel de lo que suena) y se interrumpía a sí mismo. Solo cuenta como
 # interrupción lo que supera ECHO_MARGIN veces el eco esperado de lo que está sonando.
 ECHO_WINDOW_FRAMES = 8  # ~0,65 s: cubre el retraso del Bluetooth (~0,4 s) y el de unos con cable
 ECHO_MARGIN = 1.5  # simulado con el eco grabado: sin cortes propios; la voz normal le corta en 0,3-0,5 s
 ECHO_SIMILARITY = 0.6  # lo «oído» al interrumpir se parece tanto a lo que decía Jarvis que es su eco
+ECHO_MIN_WORDS = 3  # [Nau] 29/11/2026: con menos palabras no se puede saber si es eco
 ECHO_GAIN_START = 0.5  # cuánto eco llega por cada unidad de voz reproducida; se aprende solo
 ECHO_GAIN_FILE = ROOT / "data" / "eco-aprendido.txt"
 ECHO_GAIN_RANGE = (0.02, 2.0)  # [Nau] mínimo 0,05 → 0,02: con cascos el eco es ~0,03 de lo que suena
@@ -196,8 +202,11 @@ ADDRESS_REPLY_FILLER = {"no", "si", "era", "es", "para", "ti", "a", "te", "conti
 # OpenRouter queda de reserva. Si el usuario vuelve a llamarle antes de 5 min, sigue el hilo.
 BRAIN = ClaudeBrain()
 CONTINUE_WINDOW_S = 300
+# [Nau] 29/11/2026: reforzado a petición de Nau: al interrumpirle, que conteste a lo nuevo
 INTERRUPTED_BRAIN_NOTE = (f"{USUARIO} te ha interrumpido mientras hablabas: no ha oído el final de "
-                          "tu respuesta anterior.")
+                          "tu respuesta anterior. Responde SOLO a lo que acaba de decir, que va a "
+                          "continuación; no repitas ni termines lo que estabas diciendo salvo que "
+                          "te lo pida.")
 RESUMED_BRAIN_NOTE = (f"{USUARIO} no había terminado de hablar y no ha oído tu respuesta anterior: "
                       "responde a su frase completa, que va a continuación.")
 
@@ -242,6 +251,15 @@ GOODBYE_START_MAX_WORDS = 3
 GOODBYE_WORDS = {"adios", "adio", "chao", "chau"}
 GOODBYE_ADIOS_MAX_WORDS = 5
 GOODBYE_NAME_TAIL_MAX_WORDS = 6
+# [Nau] 29/11/2026: «No, no. Chau, ya debí.» no cerraba (ni empieza ni acaba con la despedida).
+# Ahora cierra si una despedida ABRE una parte de la frase (tras un punto o una coma) y desde
+# ahí hasta el final quedan pocas palabras, sin contar el nombre (pedido por Nau: «que se duerma
+# con cualquier cosa que sea adiós, chao, hasta luego, nos vemos»)
+GOODBYE_CLAUSE = re.compile(
+    r"^(?:adios|adio|chao|chau|hasta luego|hasta pronto|hasta otra|hasta la proxima|hasta despues"
+    r"|nos vemos)\b"
+)  # «hasta mañana» y «buenas noches» solo al final (GOODBYE_END): al principio pueden ser otra cosa
+GOODBYE_CLAUSE_MAX_WORDS = 7
 # «Vale, gracias Jarvis»: una frase que es SOLO agradecimiento también cierra
 THANKS_ONLY = {"gracias", "muchas", "vale", "perfecto", "genial", "ok", "okay", "bueno", "pues",
                "a", "senor", "mil", "muy", "bien", "estupendo", "guay"}
@@ -251,8 +269,8 @@ ERROR_REPLY = "Disculpe, señor, he tenido un problema técnico con esa petició
 # [Nau] 09/11/2026: el 401 suele ser el límite de créditos de la clave «jarvis», no el saldo
 # de la cuenta. Tras el aviso se lee la respuesta igualmente, para no perderla.
 SALDO_REPLY = (
-    f"Aviso, {USUARIO}: ElevenLabs no me deja usar mi voz; seguramente la clave jarvis "
-    "ha llegado a su límite de créditos. Te respondo con la voz de Windows. "
+    "Aviso, señor: ElevenLabs no me deja usar mi voz; seguramente la clave jarvis "  # [Nau] 29/11: siempre «señor»
+    "ha llegado a su límite de créditos. Le respondo con la voz de Windows. "
 )
 
 # Activación por nombre: variantes con las que Whisper suele escribir «Jarvis»
@@ -280,6 +298,9 @@ CALL_WORDS = {"hola", "ola"}
 CALL_LIKE_WORDS = CALL_WORDS | {"olla", "holla", "jola", "bola", "cola", "pola", "mola", "gola",
                                 "la", "olaa", "holaa", "hello", "holi"}
 CALL_SPLIT_LEADS = {"por", "o", "a"}  # «por la» / «o la» / «a la» = «hola» partido en dos
+# [Nau] 29/11/2026: «¡Oh, no, Jarvis!» = «Hola Jarvis» (medido en la prueba de Nau): «oh/o» + «no»
+# justo delante del nombre; «no» suelto («No, Jarvis, eso no») sigue sin despertarle
+CALL_SPLIT_NO_LEADS = {"oh", "o"}
 # «Hola Javier», «Hola Travis»: si la frase es SOLO «hola» + nombre, el nombre puede parecerse menos
 SHORT_CALL_NAME_SIMILARITY = 0.6
 # Segunda opinión: si «base» oye algo como «Jarvis» al principio pero no la llamada entera,
@@ -335,14 +356,6 @@ MAX_CONTINUATIONS = 3
 MIC_RETRY_S = 5
 # [Nau] Mientras Escriba dicta (y un poco después) Jarvis no hace caso de lo que oye
 ESCRIBA_GRACE_S = 2.0
-# [Nau] 28/11/2026: palmadas (palmadas.py) → acción al momento, sin despertarle.
-# Solo con Jarvis en espera: no durante una charla, mientras habla ni con música o vídeo sonando.
-CLAP_ACTIONS = {
-    2: "interfaz",  # la abre o, si ya está abierta, la cierra
-    3: "spotify",  # lo abre y le da al play (cerrarlo, por ahora, a mano)
-}
-CLAP_COOLDOWN_S = 3.0  # tras una tanda, unos segundos sin hacer caso a más palmadas
-CLAP_NOTES_PER_MIN = 30  # líneas «Palmadas: golpe …» por minuto, como mucho
 # [Nau] Un solo oyente: el vigilante y el arranque de sesión lo lanzaban a la vez (08/11/2026)
 SINGLE_INSTANCE_MUTEX = "Local\\JarvisEscucha"
 ERROR_ALREADY_EXISTS = 183
@@ -603,10 +616,12 @@ def watch_for_barge_in(stream: Microphone, floor: float | None, end: float,
     """Escucha mientras Jarvis habla. Si el usuario habla (~0,3 s claramente por encima del
     eco de la propia voz de Jarvis, o un «para» que confirma Whisper), corta la voz y
     devuelve ese audio (con algo de antes) para que sea el principio de su turno."""
-    base = max(speech_threshold(floor), BARGE_IN_MIN_RMS)
+    base = max(speech_threshold(floor), barge_in_min_rms(_echo.gain))
     envelope = envelope if envelope is not None else np.zeros(0)
     recent: deque[np.ndarray] = deque(maxlen=SEGMENT_PREROLL_FRAMES + BARGE_IN_WINDOW)
     votes: deque[bool] = deque(maxlen=BARGE_IN_WINDOW)
+    near_votes: deque[bool] = deque(maxlen=BARGE_IN_WINDOW)  # [Nau] 29/11: para el log de «casi»
+    near_best, near_level = 0, 0.0
     scan: deque[np.ndarray] = deque(maxlen=STOP_SCAN_FRAMES)
     echoing: deque[bool] = deque(maxlen=BARGE_IN_WINDOW)  # ¿el eco esperado supera al ruido?
     check: StopCheck | None = None
@@ -624,6 +639,9 @@ def watch_for_barge_in(stream: Microphone, floor: float | None, end: float,
         threshold = _echo.threshold(played, base)
         loud_room = _echo.gain >= ECHO_STRONG_GAIN  # [Nau] altavoz: su voz vuelve fuerte al micro
         votes.append(rms > threshold)
+        near_votes.append(rms > BARGE_IN_NEAR * threshold)
+        if sum(near_votes) > near_best:
+            near_best, near_level = sum(near_votes), max(near_level, rms)
         echoing.append(loud_room or threshold > base)
         if loud_room or not votes[-1]:
             _echo.learn(played, rms)
@@ -649,7 +667,16 @@ def watch_for_barge_in(stream: Microphone, floor: float | None, end: float,
             check = StopCheck(list(scan))
             since_scan = 0
     _echo.finish(envelope)
+    if near_best >= BARGE_IN_FRAMES_QUIET:  # [Nau] 29/11: sin texto, solo medidas
+        log.info("Casi me interrumpe (nivel %.3f, umbral %.3f, eco %.2f): no he cortado",
+                 near_level, base, _echo.gain)
     return None
+
+
+def barge_in_min_rms(echo_gain: float) -> float:
+    """[Nau] 29/11/2026: nivel mínimo para que la voz del usuario corte a Jarvis. Con
+    auriculares (su voz apenas vuelve al micro) basta hablar normal; con altavoz, más."""
+    return BARGE_IN_MIN_RMS_HEADSET if echo_gain < HEADSET_ECHO_GAIN else BARGE_IN_MIN_RMS
 
 
 def play_file(path: Path, stream: Microphone | None = None,
@@ -959,6 +986,10 @@ def is_goodbye(text: str) -> bool:
     """¿Cierra el usuario la conversación? Mira el final de la frase, sin el nombre ni cortesías."""
     if text.rstrip().endswith("?"):
         return False
+    if order_after_goodbye(text):  # [Nau] 29/11/2026: «Chao, espera, ponme música» sigue hablando
+        return False
+    if goodbye_clause(text):
+        return True
     words = [_plain(w) for w in re.findall(r"[\w']+", text) if not is_jarvis(w)]
     if len(words) > GOODBYE_MAX_WORDS:  # [Nau] 25/11/2026: frase larga, no es una despedida
         return False
@@ -978,6 +1009,38 @@ def is_goodbye(text: str) -> bool:
         if words[-1] not in GOODBYE_TAIL:
             return False
         words.pop()
+    return False
+
+
+def _clauses(text: str) -> list[str]:
+    """Las partes de la frase, cortadas por puntos, comas y signos."""
+    return re.split(r"[,.;:!¡¿…]+", text)
+
+
+def _plain_words(text: str) -> list[str]:
+    """Palabras sin tildes ni mayúsculas y sin el nombre de Jarvis."""
+    return [_plain(w) for w in re.findall(r"[\w']+", text) if not is_jarvis(w)]
+
+
+def order_after_goodbye(text: str) -> bool:
+    """[Nau] 29/11/2026: ¿después de la despedida viene una orden? («Chao, espera, ponme música»,
+    «Nos vemos el lunes, apúntalo en la agenda»): entonces no se duerme."""
+    parts = _clauses(text)
+    for k, part in enumerate(parts):
+        said = " ".join(_plain_words(part))
+        if GOODBYE_CLAUSE.match(said) or GOODBYE_START.match(said):
+            return any(is_order(p) for p in parts[k + 1:])
+    return False
+
+
+def goodbye_clause(text: str) -> bool:
+    """[Nau] 29/11/2026: ¿una parte de la frase (tras un punto o una coma) empieza con una
+    despedida y llega casi hasta el final? «No, no. Chau, ya debí.», «Bueno, nos vemos, Jarvis»."""
+    parts = _clauses(text)
+    for k in range(len(parts)):
+        rest = _plain_words(" ".join(parts[k:]))
+        if rest and len(rest) <= GOODBYE_CLAUSE_MAX_WORDS and GOODBYE_CLAUSE.match(" ".join(rest)):
+            return True
     return False
 
 
@@ -1088,6 +1151,10 @@ def is_own_echo(heard: str, said: str) -> bool:
     heard_words = [_plain(w) for w in re.findall(r"[\w']+", heard)]
     said_words = [_plain(w) for w in re.findall(r"[\w']+", said)]
     if not heard_words or len(said_words) < len(heard_words):
+        return False
+    # [Nau] 29/11/2026: 1 o 2 palabras sueltas («de») siempre salen en lo que decía: no basta
+    # para tomarlo por eco (el 27/11 se perdió así la frase de Nau). Mejor escucharle.
+    if len(heard_words) < ECHO_MIN_WORDS:
         return False
     # [Nau] 28/11/2026: una orden suya cuyo verbo Jarvis no estaba diciendo no es eco
     # («Cámbialo a un día antes» se parecía a «…un día antes…» y se perdió)
@@ -1604,6 +1671,9 @@ def _wake_hit(text: str) -> re.Match | None:
             if (_plain(words[first].group()) == "la" and first >= 1
                     and _plain(words[first - 1].group()) in CALL_SPLIT_LEADS):
                 first -= 1
+        elif (i >= 2 and _plain(words[i - 1].group()) == "no"
+              and _plain(words[i - 2].group()) in CALL_SPLIT_NO_LEADS and is_jarvis(match.group())):
+            first = i - 2  # «Oh, no, Jarvis»
         else:
             continue
         start = max((m.end() for m in re.finditer(r"[.?!¿¡…;]", text[:words[first].start()])), default=0)
@@ -1796,7 +1866,6 @@ class ConversationThread:
 
 
 _thread = ConversationThread()
-RAW_CLAPS = RawMicClaps(MICRO_PALMADAS)  # [Nau] palmadas también por el micro sin filtro
 
 
 def onset_ratio(segment: np.ndarray) -> float:
@@ -1808,46 +1877,9 @@ def onset_ratio(segment: np.ndarray) -> float:
     return float(np.sqrt(np.mean(head ** 2))) / total if total and head.size else 0.0
 
 
-def clap_order(count: int, hud_open: bool) -> tuple[str, list[str]]:
-    """Qué hace una tanda: (para el log, acción al momento)."""
-    if CLAP_ACTIONS[count] == "interfaz":
-        if hud_open:
-            return "cerrar la interfaz", ["accion", "cerrar", "interfaz"]
-        return "abrir la interfaz", ["accion", "abrir", "interfaz"]
-    return "Spotify con la última canción", ["accion", "musica", "play"]
-
-
-def _run_clap_action(count: int) -> None:
-    """(En otro hilo) la acción de la tanda; abrir la interfaz espera a su ventana unos segundos."""
-    from acciones_pc import _hud_window
-    from herramientas_voz import parse_action, run_action
-
-    what, argv = clap_order(count, bool(_hud_window()))
-    outcome, text = run_action(parse_action(argv), order=f"{count} palmadas")
-    log.info("Palmadas: %d → %s (%s: %s)", count, what, outcome, text)
-
-
-def on_claps(count: int, where: str = "") -> bool:
-    """[Nau] 28/11/2026: una tanda de palmadas con Jarvis en espera. True si hizo algo."""
-    if count not in CLAP_ACTIONS:
-        if count > 1:  # un golpe suelto (la mesa, el teclado) no se apunta
-            log.info("Palmadas%s: %d, sin acción", where, count)
-        return False
-    playing = playing_sessions()
-    if playing:  # la batería de una canción no debe abrir nada
-        log.info("Palmadas%s: %d, ignoradas porque suena %s", where, count, ", ".join(playing))
-        return False
-    log.info("Palmadas%s: tanda de %d", where, count)
-    threading.Thread(target=_run_clap_action, args=(count,), daemon=True, name="palmadas").start()
-    return True
-
-
 def listen(stream: Microphone, wake: Model, model_name: str) -> None:
     """Bucle principal: espera a oír su nombre y lleva la conversación."""
     segmenter = Segmenter()
-    claps = ClapDetector()
-    claps_quiet_until = 0.0
-    clap_notes_since, clap_notes = 0.0, 0
     peak_rms = 0.0
     last_level_log = time.monotonic()
     last_sound = time.monotonic()
@@ -1881,24 +1913,7 @@ def listen(stream: Microphone, wake: Model, model_name: str) -> None:
         if now < deaf_until:
             if segmenter.frames:
                 segmenter = Segmenter()
-            claps = ClapDetector()
-            RAW_CLAPS.clear()
             continue
-        # [Nau] palmadas por el micro de la voz y por el del portátil sin filtro: la primera
-        # que llegue manda; la otra cae en la pausa de CLAP_COOLDOWN_S
-        clap_counts = [(claps.push(frame), "")]
-        notes = [(note, "") for note in claps.drain_notes()]
-        notes += [(note, " (portátil)") for note in RAW_CLAPS.notes()]
-        clap_counts.append((RAW_CLAPS.take(), " (portátil)"))
-        for note, where in notes:  # medidas de cada golpe, para afinar (sin audio)
-            if now - clap_notes_since > 60:
-                clap_notes_since, clap_notes = now, 0
-            clap_notes += 1
-            if clap_notes <= CLAP_NOTES_PER_MIN:
-                log.info("Palmadas%s: %s", where, note)
-        for clap_count, where in clap_counts:
-            if clap_count is not None and now >= claps_quiet_until and on_claps(clap_count, where):
-                claps_quiet_until = now + CLAP_COOLDOWN_S
         if score >= WAKE_THRESHOLD:
             log.info("Activado por «Hey Jarvis» (%.2f)", score)
             question = ""
@@ -1980,8 +1995,6 @@ def listen(stream: Microphone, wake: Model, model_name: str) -> None:
         _thread.touch()
         wake.reset()
         segmenter = Segmenter()
-        claps = ClapDetector()  # el audio de la charla no pasó por él: sin tandas a medias
-        RAW_CLAPS.clear()  # lo que oyó el del portátil durante la charla (su voz, la de Jarvis) no cuenta
         # La conversación lee el micro por su cuenta: sin esto, al acabar una de más de
         # 10 min se tomaba como «silencio digital» y se reabría el micro sin motivo
         last_sound = time.monotonic()
@@ -2000,7 +2013,6 @@ def run() -> None:
     restore_media()  # si el oyente se cayó en plena charla, la música no se queda baja
     wait_for_api()
     threading.Thread(target=warm_up_conversation_stt, daemon=True, name="stt-small").start()
-    RAW_CLAPS.start()
     try:
         BRAIN.start()  # en caliente para la primera pregunta
     except Exception:  # noqa: BLE001 - sin Sonnet, Jarvis contesta con la reserva Haiku

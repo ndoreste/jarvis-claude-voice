@@ -84,13 +84,27 @@ def _write_registry(entry: dict) -> None:
     try:
         note.parent.mkdir(parents=True, exist_ok=True)
         if not note.exists():
+            # [Nau] 04/12/2026: cada día enlaza al índice y el índice al día (si no, salen huérfanas).
             note.write_text(f"# Acciones de Jarvis · {day:%d/%m/%Y}\n\nLo que Jarvis hizo al momento "
-                            "(sin el texto de mensajes ni archivos).\n\n", encoding="utf-8")
+                            "(sin el texto de mensajes ni archivos). Volver a [[Registro de Jarvis]].\n\n",
+                            encoding="utf-8")
+            _add_to_index(folder, f"{day:%Y-%m-%d}")
         said = f"«{entry['orden']}» → " if entry["orden"] else ""
         with note.open("a", encoding="utf-8") as fh:
             fh.write(f"- {day:%H:%M} · {said}{entry['tipo']}: {entry['resultado']}\n")
     except OSError:
         pass
+
+
+def _add_to_index(folder: Path, day: str) -> None:
+    index = folder / "Registro de Jarvis.md"
+    if not index.exists():
+        index.write_text("---\ntipo: moc\n---\n\n# Registro de Jarvis\n\nLo que Jarvis hace al momento "
+                         "por voz, un día por nota. Volver a [[HOME - Claude]].\n\n## Días\n\n",
+                         encoding="utf-8")
+    if f"[[{day}]]" not in index.read_text(encoding="utf-8"):
+        with index.open("a", encoding="utf-8") as fh:
+            fh.write(f"- [[{day}]]\n")
 
 
 def _mark_undone(target: dict) -> None:

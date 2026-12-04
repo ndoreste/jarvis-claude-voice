@@ -171,3 +171,20 @@ def send(chat: str, text: str) -> None:
     if not text.strip():
         raise SpeakError("¿Qué le digo?")
     _call("send_message", {"recipient": chat, "message": text.replace("\\n", "\n")})
+
+
+SEND_FILE_TIMEOUT_S = 120  # un vídeo de 50 MB tarda en subir
+
+
+def send_file(chat: str, path: Path, caption: str = "") -> None:
+    """[Nau] 01/12/2026: manda un archivo (vídeo, foto, audio o documento) por la herramienta
+    send_file del servidor de WhatsApp. Fotos y vídeos van como multimedia; el resto, documento."""
+    global TIMEOUT_S
+    arguments = {"recipient": chat, "path": str(path)}
+    if caption.strip():
+        arguments["caption"] = caption.replace("\\n", "\n")
+    previous, TIMEOUT_S = TIMEOUT_S, SEND_FILE_TIMEOUT_S
+    try:
+        _call("send_file", arguments)
+    finally:
+        TIMEOUT_S = previous

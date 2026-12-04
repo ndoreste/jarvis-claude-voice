@@ -86,6 +86,7 @@ FILE_KINDS.update({"imagen": FILE_KINDS["foto"], "captura": (".png", ".jpg"),
                    "pdf": (".pdf",), "cancion": FILE_KINDS["audio"]})
 DEFAULT_FOLDER_FOR_KIND = {"foto": "imagenes", "imagen": "imagenes", "captura": "imagenes",
                            "video": "videos", "audio": "musica", "cancion": "musica"}
+KIND_FILLER = {"el", "la", "los", "las", "un", "una", "mi", "ultimo", "ultima", "mas", "reciente", "nuevo", "nueva"}
 SEARCH_FOLDERS = ("escritorio", "documentos", "descargas", "imagenes", "videos", "musica")
 SEARCH_SKIP = {"node_modules", "__pycache__", "venv", "AppData", "site-packages", "dist", "build"}
 SEARCH_MAX_S = 4.0
@@ -1154,6 +1155,36 @@ def find_file(query: str) -> str:
 
 def open_latest(where: str = "", kind: str = "") -> str:
     """Abre el archivo más reciente de una carpeta (y sus subcarpetas), p. ej. la última foto."""
+    path = latest_file(where, kind)
+    _start(str(path))
+    return f"abierto «{path.name}», lo último de {path.parent.name}"
+
+
+def is_file_kind(word: str) -> bool:
+    """¿Es «video», «foto», «pdf»… (un tipo de archivo) en vez de un nombre?"""
+    return _plain(word) in FILE_KINDS
+
+
+def resolve_file(query: str, where: str = "") -> Path:
+    """[Nau] 01/12/2026: el archivo que Nau nombra para enviarlo: una ruta, un tipo
+    («el último vídeo») o un nombre («el brag del segundo cerebro»)."""
+    query = query.strip().strip("«»\"'")
+    if not query:
+        raise SpeakError("¿Qué archivo le mando, señor?")
+    as_path = Path(query)
+    if as_path.is_absolute() and as_path.is_file():
+        return as_path
+    words = [w for w in _plain(query).split() if w not in KIND_FILLER]
+    if len(words) == 1 and is_file_kind(words[0]):
+        try:
+            return latest_file(where, words[0])
+        except ActionError as exc:
+            raise SpeakError(str(exc)) from exc
+    return locate(query, where)
+
+
+def latest_file(where: str = "", kind: str = "") -> Path:
+    """El archivo más reciente de una carpeta (y sus subcarpetas), opcionalmente de un tipo."""
     kind = _plain(kind)
     extensions = FILE_KINDS.get(kind, ())
     if not where.strip():
@@ -1181,8 +1212,7 @@ def open_latest(where: str = "", kind: str = "") -> str:
             break
     if best is None:
         raise ActionError(f"No hay nada{' de ese tipo' if extensions else ''} en {folder.name}.")
-    _start(str(best[1]))
-    return f"abierto «{best[1].name}», lo último de {folder.name}"
+    return best[1]
 
 
 # ── Captura y portapapeles ────────────────────────────────────────────────────

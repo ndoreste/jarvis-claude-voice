@@ -138,13 +138,16 @@ def build_parser() -> argparse.ArgumentParser:
                                          # [Nau] 28/11/2026: cambiar un evento (avisos, hora…),
                                          # VS Code, pestañas, contar archivos, estado, leer WhatsApp
                                          "evento", "codigo", "pestana", "contar", "estado",
-                                         "leer_whatsapp"])
+                                         "leer_whatsapp",
+                                         # [Nau] 02/12/2026: PC a modo VM o normal (reinicia)
+                                         "modo_pc"])
     action.add_argument("valor", nargs="?", default="")
     action.add_argument("--texto", default="", help="Contenido del archivo o texto a copiar")
     action.add_argument("--en", default="", help="Carpeta: escritorio, descargas, un proyecto…")
     action.add_argument("--abrir", action="store_true", help="Abrir el archivo al crearlo")
     action.add_argument("--lista", default="", help="Lista o canción de Spotify por su nombre")
     action.add_argument("--asunto", default="", help="Asunto del correo")
+    action.add_argument("--archivo", default="", help="WhatsApp: archivo a mandar (nombre, ruta o tipo: video, foto, pdf)")
     action.add_argument("--inicio", default="", help="Evento: 2026-11-28T17:00 (o solo la fecha)")
     action.add_argument("--fin", default="", help="Evento: fin (sin él, dura 1 hora)")
     action.add_argument("--lugar", default="", help="Evento: lugar")
